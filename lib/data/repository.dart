@@ -149,18 +149,6 @@ class Repository {
 
   // ---------------- 作业 ----------------
 
-  Future<Homework?> homeworkById(String id) async {
-    final db = await LocalDb.instance.db;
-    final rows = await db.query(
-      'homework',
-      where: 'id = ?',
-      whereArgs: [id],
-      limit: 1,
-    );
-    if (rows.isEmpty) return null;
-    return Homework.fromMap(rows.first);
-  }
-
   Future<List<Homework>> homeworkByDate(String childId, String date) async {
     final db = await LocalDb.instance.db;
     final rows = await db.query(
