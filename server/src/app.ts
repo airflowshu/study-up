@@ -20,6 +20,7 @@ import { cosRoutes } from './routes/cos.js'
 import { adminRoutes } from './routes/admin.js'
 import { appRoutes } from './routes/app.js'
 import { linkRoutes } from './routes/link.js'
+import { pushRoutes } from './routes/push.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -103,6 +104,7 @@ export async function buildApp(opts: BuildOptions = {}): Promise<FastifyInstance
   // ---- 路由 ----
   await app.register(appRoutes)
   await app.register(linkRoutes)
+  await app.register(pushRoutes)
   await app.register(authRoutes)
   await app.register(restRoutes)
   await app.register(storageRoutes)

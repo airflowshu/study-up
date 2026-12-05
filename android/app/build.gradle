@@ -5,6 +5,12 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+// 公开仓库不含 google-services.json：只有当文件存在时才挂载 Google Services 插件，
+// 避免外部克隆构建直接失败；本地/CI 注入 google-services.json 后自动启用原生 FCM。
+if (file("google-services.json").exists()) {
+    apply plugin: "com.google.gms.google-services"
+}
+
 // ---- 发布签名配置 ----
 //
 // 口令与密钥库位置放在 android/key.properties（已 gitignore），CI 上由

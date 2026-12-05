@@ -1,7 +1,7 @@
 name: homework_app
 description: "家庭作业 - 家长布置，孩子查看"
 publish_to: 'none'
-version: 1.2.1+13
+version: 1.2.2+14
 
 environment:
   sdk: ^3.6.2
@@ -28,6 +28,9 @@ dependencies:
   url_launcher: ^6.3.0
   file_picker: ^11.0.3
   open_filex: ^5.0.0
+  # 新作业系统推送（FCM，无 GMS 或未配置 google-services.json 时静默降级）
+  firebase_core: ^3.10.1
+  firebase_messaging: ^15.2.1
 
 dev_dependencies:
   flutter_test:

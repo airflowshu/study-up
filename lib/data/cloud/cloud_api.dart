@@ -679,4 +679,36 @@ class CloudApi {
       return false;
     }
   }
+
+  // ---------------- 推送令牌 ----------------
+
+  /// 孩子端向服务端登记当前设备的 FCM 令牌。
+  Future<void> registerPushToken(
+    String token, {
+    String platform = 'android',
+  }) async {
+    final uri = Uri.parse('${CloudConfig.baseUrl}/v1/push/token');
+    await _send(
+      'PUT',
+      uri,
+      jsonBody: {'token': token, 'platform': platform},
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
+  /// 孩子退出登录前注销当前设备的 FCM 令牌。
+  /// 失败不抛异常：退出登录必须总是能退掉，且服务端 signout 还会按 device_id 兜底清理。
+  Future<void> unregisterPushToken({String? token}) async {
+    try {
+      final uri = Uri.parse('${CloudConfig.baseUrl}/v1/push/token');
+      await _send(
+        'DELETE',
+        uri,
+        jsonBody: {if (token != null && token.isNotEmpty) 'token': token},
+        timeout: const Duration(seconds: 10),
+      );
+    } catch (_) {
+      // 网络问题不影响本地退出
+    }
+  }
 }

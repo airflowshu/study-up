@@ -32,6 +32,7 @@ base64 -w0 android/upload-keystore.jks | clip
 | `ANDROID_KEY_ALIAS` | `homework` | 密钥别名 |
 | `ANDROID_KEY_PASSWORD` | `android/key.properties` 里的 `keyPassword` | 密钥口令 |
 | `API_BASE` | `https://你的域名` | 服务端根地址；地址是编译期常量，缺了包会连占位域名 |
+| `ANDROID_GOOGLE_SERVICES_JSON_BASE64` | `base64 -w0 android/app/google-services.json`（可选） | Firebase 配置；填了即在构建时启用 FCM 新作业推送，不填则静默降级 |
 
 `API_BASE` 用 secret 而不是明文写进 workflow，是因为它会以 `--dart-define` 的形式出现在 runner 的命令行上，secret 会被日志自动打码。
 

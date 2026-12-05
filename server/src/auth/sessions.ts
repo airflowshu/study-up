@@ -15,6 +15,7 @@ export interface SessionRow {
   family_id: string
   role: Role
   child_id: string | null
+  device_id: string | null
   expires_at: number
   revoked_at: number | null
 }
@@ -54,7 +55,7 @@ export async function findLiveSession(
   refreshToken: string,
 ): Promise<SessionRow | null> {
   const res = await pool.query<SessionRow>(
-    `SELECT id, family_id, role, child_id, expires_at, revoked_at
+    `SELECT id, family_id, role, child_id, device_id, expires_at, revoked_at
        FROM sessions WHERE refresh_hash = $1 LIMIT 1`,
     [hash(refreshToken)],
   )

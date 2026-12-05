@@ -8,6 +8,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { conflict, unauthorized } from '../errors.js'
 import { attachAuth, requireAuth } from '../auth/guard.js'
 import { pool } from '../db/pool.js'
+import { notifyNewHomeworks } from '../push/fcm.js'
 import {
   buildDelete,
   buildInsert,
@@ -91,6 +92,10 @@ export async function restRoutes(app: FastifyInstance): Promise<void> {
 
       try {
         const res = await pool.query(built.text, built.values)
+        // 家长新建作业后异步推送给对应孩子的设备，绝不阻塞保存响应
+        if (table.name === 'homework' && auth.role === 'parent' && res.rows.length > 0) {
+          void notifyNewHomeworks(res.rows as Array<Record<string, unknown>>, req.log)
+        }
         if (!wantsRepresentation(req)) {
           return reply.code(201).send()
         }
@@ -115,6 +120,25 @@ export async function restRoutes(app: FastifyInstance): Promise<void> {
 
       try {
         const res = await pool.query(built.text, built.values)
+        // 家长软删孩子时顺手清掉他名下设备的推送令牌，避免孤儿令牌残留
+        if (
+          table.name === 'children' &&
+          auth.role === 'parent' &&
+          patch['is_deleted'] === true &&
+          res.rows.length > 0
+        ) {
+          const ids = (res.rows as Array<{ id?: unknown }>)
+            .map((r) => (typeof r.id === 'string' ? r.id : ''))
+            .filter(Boolean)
+          if (ids.length > 0) {
+            void pool
+              .query(
+                'DELETE FROM push_tokens WHERE family_id = $1 AND child_id = ANY($2::text[])',
+                [auth.familyId, ids],
+              )
+              .catch(() => {})
+          }
+        }
         // 匹配 0 行也是 200 + []，绝不能 404：
         // 客户端靠这个判断"云端还没有这行"，进而补一次 insert。
         return reply.send(wantsRepresentation(req) ? res.rows : res.rows)

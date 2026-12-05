@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 
 import '../core/theme.dart';
 import '../data/cloud/cloud_api.dart';
+import '../data/cloud/push_service.dart';
 import '../data/cloud/sync_service.dart';
 import '../data/repository.dart';
 import '../models/models.dart';
@@ -37,6 +38,30 @@ class SyncNotice {
   const SyncNotice(this.kind, this.text);
   final SyncNoticeKind kind;
   final String text;
+}
+
+/// 待孩子端消费的「点击推送打开某条新作业详情」意图。
+class PendingPushOpen {
+  const PendingPushOpen({
+    required this.seq,
+    required this.target,
+    required this.fromColdStart,
+  });
+
+  final int seq;
+  final PushHomeworkTarget target;
+  final bool fromColdStart;
+}
+
+/// App 在前台时收到新作业推送的轻量提示事件。
+class ForegroundPushNotice {
+  const ForegroundPushNotice({
+    required this.seq,
+    required this.target,
+  });
+
+  final int seq;
+  final PushHomeworkTarget target;
 }
 
 /// 全局状态：登录角色、家庭、孩子列表、当前查看的孩子。
@@ -94,6 +119,84 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   String? _activeChildId; // 家长端当前查看的孩子
   String? _loggedChildId; // 孩子端已登录的孩子
+  bool _isParentPreview = false; // 家长一键预览孩子端时不登记推送令牌
+
+  // ---------------- FCM 推送意图 ----------------
+
+  int _pushOpenSeq = 0;
+  PendingPushOpen? _pendingPushOpen;
+  PendingPushOpen? get pendingPushOpen => _pendingPushOpen;
+
+  int _foregroundPushSeq = 0;
+  ForegroundPushNotice? _foregroundPushNotice;
+  ForegroundPushNotice? get foregroundPushNotice => _foregroundPushNotice;
+
+  /// 初始化 FCM 推送。必须在 [init] 之后调用；无 GMS 或未配置时内部静默降级。
+  Future<void> initPush() async {
+    await PushService.instance.init(
+      onOpenHomework: (target, {required bool fromColdStart}) {
+        queuePushOpen(target, fromColdStart: fromColdStart);
+      },
+      onForegroundHomework: (target) {
+        queueForegroundPush(target);
+      },
+      onTokenRefresh: (token) {
+        unawaited(_syncPushRegistration(knownToken: token));
+      },
+    );
+    unawaited(_syncPushRegistration());
+  }
+
+  void queuePushOpen(
+    PushHomeworkTarget target, {
+    required bool fromColdStart,
+  }) {
+    if (_disposed) return;
+    _pendingPushOpen = PendingPushOpen(
+      seq: ++_pushOpenSeq,
+      target: target,
+      fromColdStart: fromColdStart,
+    );
+    notifyListeners();
+  }
+
+  void consumePendingPushOpen(int seq) {
+    if (_pendingPushOpen?.seq == seq) {
+      _pendingPushOpen = null;
+    }
+  }
+
+  void queueForegroundPush(PushHomeworkTarget target) {
+    if (_disposed || role != Role.child) return;
+    final c = loggedChild;
+    if (c == null) return;
+    if (target.childId.isNotEmpty && target.childId != c.id) return;
+    // 前台收到新作业立刻静默拉取，让列表无感更新
+    unawaited(syncNow());
+    _foregroundPushNotice = ForegroundPushNotice(
+      seq: ++_foregroundPushSeq,
+      target: target,
+    );
+    notifyListeners();
+  }
+
+  void consumeForegroundPushNotice(int seq) {
+    if (_foregroundPushNotice?.seq == seq) {
+      _foregroundPushNotice = null;
+    }
+  }
+
+  Future<void> _syncPushRegistration({String? knownToken}) async {
+    if (_disposed || !ready) return;
+    if (role != Role.child || _isParentPreview) return;
+    final c = loggedChild;
+    if (c == null) return;
+    if (!await ensureCloudSession()) return;
+    await PushService.instance.ensureRegisteredForChild(
+      childId: c.id,
+      knownToken: knownToken,
+    );
+  }
 
   Child? get activeChild {
     if (_activeChildId == null) return children.isEmpty ? null : children.first;
@@ -311,6 +414,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> setRole(Role r) async {
     role = r;
+    if (r != Role.child) _isParentPreview = false;
     await _repo.writeMeta('role', r.name);
     notifyListeners();
     // 「家人端身份」和「云端会话」是分开存的：孩子端退出登录会把 token 清掉，
@@ -404,12 +508,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       children = await _repo.children();
 
       _loggedChildId = c.id;
+      _isParentPreview = false;
       await _repo.writeMeta('logged_child', c.id);
       role = Role.child;
       await _repo.writeMeta('role', Role.child.name);
       notifyListeners();
       SyncService.instance.markFamilyDirty();
       unawaited(syncNow());
+      unawaited(_syncPushRegistration());
       return LoginResult.ok;
     } on CloudException catch (e) {
       // 404 有两种：家庭码不存在、这个家里没这个名字。
@@ -422,11 +528,13 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> logoutChild() async {
     _loggedChildId = null;
+    _isParentPreview = false;
     await _repo.deleteMeta('logged_child');
     role = Role.none;
     await _repo.deleteMeta('role');
     notifyListeners();
-    // 退出即吊销服务端会话，别让旧 refresh token 一直有效
+    // 退出前先解绑推送令牌，再吊销服务端会话
+    await PushService.instance.unregister();
     await CloudApi.instance.signOut();
   }
 
@@ -435,6 +543,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     final c = activeChild;
     if (c == null) return;
     _loggedChildId = c.id;
+    _isParentPreview = true;
     await _repo.writeMeta('logged_child', c.id);
     role = Role.child;
     await _repo.writeMeta('role', Role.child.name);
@@ -492,6 +601,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// 打勾 / 取消打勾。先写本地立即生效，再后台把这两个字段回传云端。
   Future<void> setHomeworkDone(Homework hw, bool done) async {
     await _repo.setDone(hw.id, done);
+    syncStamp++;
     notifyListeners();
     // 只回写 is_done / done_at，不拉全量。打勾是最频繁的操作，
     // 每勾一次都顺手拉 500 条作业纯属浪费流量。
@@ -658,6 +768,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // 同步可能带来新数据，让页面重新取一次
     syncStamp++;
     notifyListeners();
+    // 若启动时离线导致 FCM 令牌尚未登记，趁网络恢复后的第一次同步顺手补登
+    if (role == Role.child && SyncService.instance.phase == SyncPhase.done) {
+      unawaited(_syncPushRegistration());
+    }
   }
 
   Future<void> resetAll() async {
@@ -669,9 +783,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     children = [];
     _activeChildId = null;
     _loggedChildId = null;
+    _isParentPreview = false;
     role = Role.none;
     notifyListeners();
-    // 本机清空的同时吊销服务端会话，否则那台设备上的 refresh token 还活着
+    // 本机清空的同时解绑推送并吊销服务端会话，否则那台设备上的 refresh token 还活着
+    await PushService.instance.unregister();
     await CloudApi.instance.signOut();
   }
 }

@@ -10,6 +10,7 @@ import '../../core/utils.dart';
 import '../../data/cloud/sync_service.dart';
 import '../../data/repository.dart';
 import '../../models/models.dart';
+import '../../state/app_state.dart';
 import '../../state/study_timer.dart';
 import '../../widgets/common.dart';
 import '../../widgets/homework_card.dart';
@@ -38,6 +39,17 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
 
   /// 正在跑一次网络刷新。用来给右上角按钮挂「刷新中」状态，并挡住连点。
   bool _refreshing = false;
+  int _lastSyncStamp = -1;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final stamp = AppStateScope.of(context).syncStamp;
+    if (_lastSyncStamp != -1 && stamp != _lastSyncStamp) {
+      unawaited(_load());
+    }
+    _lastSyncStamp = stamp;
+  }
 
   @override
   void initState() {

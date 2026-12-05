@@ -87,6 +87,11 @@ outputs/
 key.properties
 # 密钥库的 base64 副本（只为粘贴到 GitHub Secrets，等同私钥，绝不入库）
 android/upload-keystore.base64.txt
+# Firebase 凭据（含项目 API Key / 服务账号私钥，绝不入公有仓库）
+android/app/google-services.json
+android/google-services.base64.txt
+*firebase-adminsdk*.json
+*service-account*.json
 
 # ---- 根目录验收截图（含真实家庭码与孩子姓名，不入库）----
 /*.png

@@ -10,6 +10,7 @@ import '../../core/utils.dart';
 import '../../data/cloud/sync_service.dart';
 import '../../data/repository.dart';
 import '../../models/models.dart';
+import '../../state/app_state.dart';
 import '../../widgets/common.dart';
 import '../../widgets/homework_card.dart';
 import '../shared/homework_detail_page.dart';
@@ -20,10 +21,16 @@ class ChildCalendarPage extends StatefulWidget {
     super.key,
     required this.device,
     required this.child,
+    this.focusDate,
+    this.focusVersion = 0,
   });
 
   final DeviceType device;
   final Child child;
+
+  /// 由外部（如点击推送打开非今日作业）指定要定位的日期。
+  final DateTime? focusDate;
+  final int focusVersion;
 
   @override
   State<ChildCalendarPage> createState() => _ChildCalendarPageState();
@@ -31,17 +38,60 @@ class ChildCalendarPage extends StatefulWidget {
 
 class _ChildCalendarPageState extends State<ChildCalendarPage> {
   final _repo = Repository.instance;
-  DateTime _focused = DateTime.now();
-  DateTime _selected = DateTime.now();
+  late DateTime _focused = widget.focusDate ?? DateTime.now();
+  late DateTime _selected = widget.focusDate ?? DateTime.now();
   Set<String> _marked = {};
   List<Homework> _dayItems = [];
   bool _loading = true;
+  int _lastSyncStamp = -1;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final stamp = AppStateScope.of(context).syncStamp;
+    if (_lastSyncStamp != -1 && stamp != _lastSyncStamp) {
+      unawaited(_loadMarks(_focused.year, _focused.month));
+      unawaited(_loadDay(_selected));
+    }
+    _lastSyncStamp = stamp;
+  }
 
   @override
   void initState() {
     super.initState();
     _loadMarks(_focused.year, _focused.month);
     _loadDay(_selected);
+    // 推送或回到前台触发的同步完成后，日历圆点与当日列表都要跟着刷新
+    SyncService.instance.addListener(_onSyncChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ChildCalendarPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focusVersion != oldWidget.focusVersion &&
+        widget.focusDate != null) {
+      final target = widget.focusDate!;
+      setState(() {
+        _focused = target;
+        _selected = target;
+      });
+      _loadMarks(target.year, target.month);
+      _loadDay(target);
+    }
+  }
+
+  void _onSyncChanged() {
+    if (!mounted) return;
+    if (SyncService.instance.phase == SyncPhase.done) {
+      unawaited(_loadMarks(_focused.year, _focused.month));
+      unawaited(_loadDay(_selected));
+    }
+  }
+
+  @override
+  void dispose() {
+    SyncService.instance.removeListener(_onSyncChanged);
+    super.dispose();
   }
 
   Future<void> _loadMarks(int year, int month) async {

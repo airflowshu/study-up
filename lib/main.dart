@@ -75,6 +75,11 @@ Future<void> _bootstrap() async {
     await state.init();
     bootMark('state.init done');
 
+    // 初始化 FCM 推送：无 GMS 或未配置 google-services.json 时静默跳过，
+    // 绝不阻塞启动；冷启动点击推送打开时在此阶段捕获目标作业。
+    await state.initPush();
+    bootMark('push init done');
+
     // 版本号先读出来：设置页和孩子端「我的」都要显示，
     // 晚读会让这两处先闪一下占位符。
     // 放在 init 之后：包信息读不到不算致命，别让它拖垮启动。

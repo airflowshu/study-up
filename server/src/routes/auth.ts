@@ -204,7 +204,18 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const raw = typeof body.refresh_token === 'string' ? body.refresh_token : ''
     if (raw) {
       const session = await findLiveSession(raw)
-      if (session) await revokeSession(session.id)
+      if (session) {
+        await revokeSession(session.id)
+        // 孩子端退出时同步解绑该设备的推送令牌，防止换人使用或退出后仍收到通知
+        if (session.role === 'child' && session.device_id && session.child_id) {
+          await pool
+            .query(
+              'DELETE FROM push_tokens WHERE device_id = $1 AND child_id = $2',
+              [session.device_id, session.child_id],
+            )
+            .catch(() => {})
+        }
+      }
     }
     return reply.code(204).send()
   })

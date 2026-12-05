@@ -60,6 +60,10 @@ class SyncService extends ChangeNotifier {
   // 现在每次调用都排到上一次之后执行，保证最后一次写入一定会到达云端。
   Future<void> _chain = Future<void>.value();
 
+  /// 等当前排队中的同步跑完。用于从推送冷启动时复用启动期已发出的同步，
+  /// 避免紧接着再排队跑一遍全量拉取。
+  Future<void> whenIdle() => _chain;
+
   Repository get _repo => Repository.instance;
   CloudApi get _api => CloudApi.instance;
 

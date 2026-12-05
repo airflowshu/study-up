@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- 监听网络恢复：断网时写的数据，网一回来自动补传 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- Android 13+ 系统通知权限：家长布置新作业时通过 FCM 弹窗提醒孩子 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- 拍照录入作业，用户拒绝时降级为仅相册，故不设 required -->
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
@@ -42,6 +44,16 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- FCM 默认通知渠道、状态栏图标与着色（渠道在 MainActivity.onCreate 里创建） -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="homework_new" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_stat_homework" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/notification_accent" />
     </application>
     <queries>
         <intent>

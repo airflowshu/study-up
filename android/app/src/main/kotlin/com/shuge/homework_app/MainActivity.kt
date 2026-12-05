@@ -1,10 +1,14 @@
 package com.shuge.homework_app
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
@@ -34,6 +38,32 @@ class MainActivity : FlutterActivity() {
 
     private val imgSrcRegex =
         Regex("""<img[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ensureHomeworkNotificationChannel()
+    }
+
+    /**
+     * 预建 Android 8+ 通知渠道 `homework_new`（与服务端 FCM payload 的 channel_id 对齐）。
+     *
+     * 必须设为 IMPORTANCE_HIGH：否则澎湃/Android 13+ 上收到的新作业通知只会静默折叠进状态栏，
+     * 不会弹横幅提醒孩子。渠道创建是幂等的，已存在时由系统保持用户的个性化设置。
+     */
+    private fun ensureHomeworkNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            "homework_new",
+            "新作业通知",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "家长布置新作业时发送提醒"
+            enableVibration(true)
+            setShowBadge(true)
+        }
+        nm.createNotificationChannel(channel)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
