@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -78,6 +79,8 @@ class CloudApi {
   String _deviceId = '';
   bool _loaded = false;
   Future<bool>? _authInFlight;
+  bool _storageConfigLoaded = false;
+  Future<void>? _storageConfigInFlight;
 
   /// 全进程共用一个 HTTP 客户端，**连接会复用**。
   ///
@@ -577,6 +580,152 @@ class CloudApi {
   }
 
   // ---------------- 图片 ----------------
+
+  /// 启动或首次播视频前取一次存储配置（拿到 COS 直链域名）。
+  /// 失败不抛：退回本站 302 通道，功能照常工作。
+  Future<void> loadStorageConfig() {
+    if (_storageConfigLoaded) return Future<void>.value();
+    final inFlight = _storageConfigInFlight;
+    if (inFlight != null) return inFlight;
+    final fut = _loadStorageConfigInner()
+        .whenComplete(() => _storageConfigInFlight = null);
+    _storageConfigInFlight = fut;
+    return fut;
+  }
+
+  Future<void> _loadStorageConfigInner() async {
+    try {
+      final res = await _http
+          .get(
+            Uri.parse('${CloudConfig.baseUrl}/v1/storage/config'),
+            headers: const {'Accept': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode < 200 || res.statusCode >= 300) return;
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      if (body is Map) {
+        final base = body['image_base'];
+        if (base is String && base.isNotEmpty) {
+          CloudConfig.storageBase = base.replaceAll(RegExp(r'/+$'), '');
+        }
+        _storageConfigLoaded = true;
+      }
+    } catch (_) {
+      // 网络不通时下次播视频再尝试一次
+    }
+  }
+
+  /// 流式上传一个大文件（文档 / 视频），避免把上百 MB 视频整块读进内存。
+  ///
+  /// 优先拿预签名 URL 直传腾讯云 COS；未启用 COS 或预签名失败时回退 NAS 流式通道。
+  Future<void> uploadFile(
+    String key,
+    File file,
+    String contentType,
+  ) async {
+    final length = await file.length();
+    if (await _uploadFileToCos(key, file, length, contentType)) return;
+
+    if (!await ensureAuth()) {
+      throw CloudException(
+        lastAuthFailureWasNetwork ? '连不上网，稍后自动重试' : '登录已失效，请重新登录',
+        authMissing: !lastAuthFailureWasNetwork,
+      );
+    }
+
+    final uri = Uri.parse(
+        '${CloudConfig.baseUrl}/v1/storages/object/${CloudConfig.bucket}/$key');
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30);
+    try {
+      final request = await client.postUrl(uri);
+      request.headers.set('Authorization', 'Bearer $_token');
+      request.headers.set('x-device-id', _deviceId);
+      request.headers.set('Content-Type', contentType);
+      request.headers.set('Accept', 'application/json');
+      request.contentLength = length;
+      await request.addStream(file.openRead());
+      final response =
+          await request.close().timeout(const Duration(minutes: 5));
+      final bodyText = await response.transform(utf8.decoder).join();
+      requestCount++;
+      bytesOut += length;
+      bytesIn += utf8.encode(bodyText).length;
+      lastErrorWasNetwork = false;
+      if (response.statusCode >= 400) {
+        throw CloudException(
+          '文件上传失败（${response.statusCode}）',
+          detail: bodyText,
+          status: response.statusCode,
+        );
+      }
+    } on CloudException {
+      rethrow;
+    } catch (e) {
+      lastErrorWasNetwork = true;
+      throw CloudException('网络不稳定，稍后会自动重试', detail: '$e');
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<bool> _uploadFileToCos(
+    String key,
+    File file,
+    int length,
+    String contentType,
+  ) async {
+    try {
+      final res = await _send(
+        'POST',
+        Uri.parse('${CloudConfig.baseUrl}/v1/storages/presign'),
+        jsonBody: {'key': key, 'content_type': contentType},
+      );
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        debugPrint('presign ${res.statusCode}: ${res.body}');
+        return false;
+      }
+
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      if (body is! Map) return false;
+      final uploadUrl = body['upload_url'];
+      if (uploadUrl is! String || uploadUrl.isEmpty) return false;
+
+      final headers = <String, String>{'Content-Type': contentType};
+      final signed = body['headers'];
+      if (signed is Map) {
+        signed.forEach((k, v) {
+          if (k is String && v is String) headers[k] = v;
+        });
+      }
+
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 30);
+      try {
+        final request = await client.putUrl(Uri.parse(uploadUrl));
+        headers.forEach((k, v) => request.headers.set(k, v));
+        // COS PUT 必须带精确 Content-Length（不走 chunked）
+        request.contentLength = length;
+        await request.addStream(file.openRead());
+        final response =
+            await request.close().timeout(const Duration(minutes: 5));
+        final respBody = await response.transform(utf8.decoder).join();
+        requestCount++;
+        bytesOut += length;
+        bytesIn += utf8.encode(respBody).length;
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          return true;
+        }
+        debugPrint('cos stream put ${response.statusCode}: $respBody');
+        return false;
+      } finally {
+        client.close();
+      }
+    } catch (e) {
+      debugPrint('cos stream put failed: $e');
+      return false;
+    }
+  }
 
   /// 上传一张图，key 形如 `f/<家庭id>/homework/<作业id>/<序号>.jpg`。
   Future<void> uploadImage(String key, List<int> bytes, String contentType) async {

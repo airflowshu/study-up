@@ -1,14 +1,20 @@
-import { ExternalLink, FileText, Link2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { ExternalLink, FileText, Film, Link2, Play, X } from 'lucide-react'
 import { imageUrl } from '@/components/image'
 import { cn } from '@/lib/cn'
-import type { Attachment } from '@/lib/types'
+import { enterModal, exitModal, isTopModal } from '@/lib/modal'
+import { isVideoAttachment, type Attachment } from '@/lib/types'
 
 /**
- * 附件卡片：文档和链接两种形态共用一块。
+ * 附件卡片：文档（PDF / DOCX）、视频（MP4 / MOV / WebM）和链接三种形态共用一块。
  *
- * 视觉刻意和手机端保持一致 —— 家长在电脑上布置的作业，孩子手机上看到的是
- * 同一张卡片（类型图标 + 名字 + 类型·大小 / 标题 + 站点），不会出现
- * 「电脑上像附件、手机上像正文」的错位。
+ * 视觉刻意和手机端保持一致 —— 家长在电脑上布置的作业，孩子平板上看到的是
+ * 同一种视觉层次：
+ *  - 文档/链接：单行卡片；
+ *  - 视频：列表摘要与编辑区显示紧凑播放卡（点击弹灯箱播放器预览），
+ *    详情抽屉里直接内嵌 `<video controls>` 原地播放（走腾讯云 COS Range 分段流式播放，
+ *    避免 COS 默认域名 `Content-Disposition: attachment` 导致新标签页直接变下载）。
  */
 
 export function formatBytes(bytes: number): string {
@@ -21,8 +27,27 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB`
 }
 
+export function formatVideoDuration(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return ''
+  const total = Math.round(seconds)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(s).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
 function kindLabel(a: Attachment): string {
   const n = `${a.mime} ${a.name}`.toLowerCase()
+  if (isVideoAttachment(a)) {
+    const parts = ['视频']
+    const dur = formatVideoDuration(a.duration)
+    if (dur) parts.push(dur)
+    const size = formatBytes(a.size)
+    if (size) parts.push(size)
+    return parts.join(' · ')
+  }
   let type = '文件'
   if (n.includes('pdf')) type = 'PDF'
   else if (n.includes('doc')) type = 'DOCX'
@@ -30,7 +55,7 @@ function kindLabel(a: Attachment): string {
   return size ? `${type} · ${size}` : type
 }
 
-function open(attachment: Attachment): void {
+function openExternal(attachment: Attachment): void {
   const href = attachment.kind === 'link'
     ? attachment.url
     : attachment.key
@@ -41,20 +66,101 @@ function open(attachment: Attachment): void {
   window.open(href, '_blank', 'noopener,noreferrer')
 }
 
+function VideoModal({
+  src,
+  title,
+  onClose,
+}: {
+  src: string
+  title: string
+  onClose: () => void
+}) {
+  const token = useRef(Symbol('video-modal')).current
+
+  useEffect(() => {
+    enterModal(token)
+    return () => exitModal(token)
+  }, [token])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !isTopModal(token)) return
+      onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose, token])
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title || '视频播放'}
+      onClick={onClose}
+    >
+      <div
+        className="relative flex w-full max-w-[880px] flex-col overflow-hidden rounded-xl border border-white/10 bg-black shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-2.5 text-white">
+          <div className="flex min-w-0 items-center gap-2">
+            <Film className="size-4 shrink-0 text-white/75" />
+            <span className="truncate text-[13px] font-medium">
+              {title || '视频播放'}
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭视频播放"
+            onClick={onClose}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-white/75 transition-colors hover:bg-white/10 hover:text-white"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+        <video
+          src={src}
+          controls
+          autoPlay
+          playsInline
+          preload="metadata"
+          className="max-h-[78vh] w-full bg-black"
+        />
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 export function AttachmentCard({
   attachment,
   onRemove,
   compact = false,
+  previewUrl,
+  progress,
 }: {
   attachment: Attachment
   /** 传了才显示删除按钮；详情页和摘要里不给删 */
   onRemove?: () => void
   compact?: boolean
+  /** 编辑页本地视频尚未传完时也可提前预览的 blob URL */
+  previewUrl?: string
+  /** 上传进度 0-100（仅上传中显示进度条） */
+  progress?: number
 }) {
+  const [videoOpen, setVideoOpen] = useState(false)
+
   const isLink = attachment.kind === 'link'
+  const isVideo = isVideoAttachment(attachment)
+  const videoSrc = isVideo
+    ? previewUrl || (attachment.key ? imageUrl(attachment.key) : '')
+    : ''
+
   const title = isLink
     ? attachment.title || attachment.site || attachment.url
-    : attachment.name || '未命名文件'
+    : attachment.name || (isVideo ? '未命名视频' : '未命名文件')
+
   const meta = isLink
     ? attachment.site || (() => {
         try {
@@ -65,63 +171,148 @@ export function AttachmentCard({
       })()
     : kindLabel(attachment)
 
-  const enabled = isLink ? Boolean(attachment.url) : Boolean(attachment.key)
+  const uploading = typeof progress === 'number' && progress < 100
+  const enabled = isLink
+    ? Boolean(attachment.url)
+    : isVideo
+      ? Boolean(videoSrc)
+      : Boolean(attachment.key)
+
+  // 详情抽屉里的视频：直接内嵌播放器，点一下就能播，不用再跳新标签页变下载
+  if (isVideo && !compact && !onRemove && videoSrc) {
+    return (
+      <div className="overflow-hidden rounded-xl border border-line bg-surface">
+        <div className="flex items-center gap-2.5 border-b border-line px-3 py-2">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-soft text-primary-soft-fg">
+            <Film className="size-4" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13px] font-medium text-fg" title={title}>
+              {title}
+            </p>
+            <p className="truncate text-[11.5px] text-subtle">{meta}</p>
+          </div>
+          {attachment.key ? (
+            <button
+              type="button"
+              title="下载视频原文件"
+              aria-label="下载视频原文件"
+              className="flex size-7 shrink-0 items-center justify-center rounded-md text-subtle transition-colors hover:bg-surface-3 hover:text-fg"
+              onClick={() => openExternal(attachment)}
+            >
+              <ExternalLink className="size-3.5" />
+            </button>
+          ) : null}
+        </div>
+        <video
+          src={videoSrc}
+          controls
+          playsInline
+          preload="metadata"
+          className="block max-h-[360px] w-full bg-black"
+        />
+      </div>
+    )
+  }
+
+  const handleOpen = () => {
+    if (!enabled) return
+    if (isVideo) {
+      setVideoOpen(true)
+      return
+    }
+    openExternal(attachment)
+  }
 
   return (
-    <div
-      className={cn(
-        'group flex items-center gap-2.5 rounded-lg border border-line bg-surface px-2.5',
-        compact ? 'py-1.5' : 'py-2',
-        enabled && 'cursor-pointer transition-colors hover:border-line-strong',
-      )}
-      role={enabled ? 'button' : undefined}
-      tabIndex={enabled ? 0 : undefined}
-      onClick={() => enabled && open(attachment)}
-      onKeyDown={(e) => {
-        if (enabled && (e.key === 'Enter' || e.key === ' ')) {
-          e.preventDefault()
-          open(attachment)
-        }
-      }}
-      title={isLink ? attachment.url : attachment.name}
-    >
-      <span
+    <>
+      <div
         className={cn(
-          'flex shrink-0 items-center justify-center rounded-md',
-          compact ? 'size-7' : 'size-9',
-          isLink ? 'bg-primary-soft text-primary-soft-fg' : 'bg-surface-3 text-muted',
+          'group relative flex items-center gap-2.5 overflow-hidden rounded-lg border border-line bg-surface px-2.5',
+          compact ? 'py-1.5' : 'py-2',
+          enabled && 'cursor-pointer transition-colors hover:border-line-strong',
         )}
+        role={enabled ? 'button' : undefined}
+        tabIndex={enabled ? 0 : undefined}
+        onClick={handleOpen}
+        onKeyDown={(e) => {
+          if (enabled && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault()
+            handleOpen()
+          }
+        }}
+        title={isLink ? attachment.url : attachment.name}
       >
-        {isLink ? (
-          <Link2 className={compact ? 'size-3.5' : 'size-4'} />
-        ) : (
-          <FileText className={compact ? 'size-3.5' : 'size-4'} />
-        )}
-      </span>
+        <span
+          className={cn(
+            'flex shrink-0 items-center justify-center rounded-md',
+            compact ? 'size-7' : 'size-9',
+            isLink || isVideo
+              ? 'bg-primary-soft text-primary-soft-fg'
+              : 'bg-surface-3 text-muted',
+          )}
+        >
+          {isLink ? (
+            <Link2 className={compact ? 'size-3.5' : 'size-4'} />
+          ) : isVideo ? (
+            <Play className={cn(compact ? 'size-3.5' : 'size-4', 'fill-current')} />
+          ) : (
+            <FileText className={compact ? 'size-3.5' : 'size-4'} />
+          )}
+        </span>
 
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-[13px] font-medium text-fg">{title}</p>
-        <p className="truncate text-[11.5px] text-subtle">
-          {!enabled ? '还没传完' : meta}
-        </p>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[13px] font-medium text-fg">{title}</p>
+          <p className="truncate text-[11.5px] text-subtle">
+            {uploading
+              ? `上传中 ${progress}% · ${meta}`
+              : !enabled
+                ? '还没传完'
+                : meta}
+          </p>
+        </div>
+
+        {onRemove ? (
+          <button
+            type="button"
+            aria-label="移除这个附件"
+            className="flex size-6 shrink-0 items-center justify-center rounded text-subtle opacity-0 transition-opacity hover:bg-surface-3 hover:text-danger-fg group-hover:opacity-100"
+            onClick={(e) => {
+              e.stopPropagation()
+              onRemove()
+            }}
+          >
+            <X className="size-3.5" />
+          </button>
+        ) : enabled ? (
+          isVideo ? (
+            <Play className="size-3.5 shrink-0 text-subtle" />
+          ) : (
+            <ExternalLink className="size-3.5 shrink-0 text-subtle" />
+          )
+        ) : null}
+
+        {uploading ? (
+          <span
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-primary/15"
+            aria-hidden
+          >
+            <span
+              className="block h-full bg-primary transition-[width] duration-150"
+              style={{ width: `${Math.max(4, progress)}%` }}
+            />
+          </span>
+        ) : null}
       </div>
 
-      {onRemove ? (
-        <button
-          type="button"
-          aria-label="移除这个附件"
-          className="flex size-6 shrink-0 items-center justify-center rounded text-subtle opacity-0 transition-opacity hover:bg-surface-3 hover:text-danger-fg group-hover:opacity-100"
-          onClick={(e) => {
-            e.stopPropagation()
-            onRemove()
-          }}
-        >
-          <X className="size-3.5" />
-        </button>
-      ) : enabled ? (
-        <ExternalLink className="size-3.5 shrink-0 text-subtle" />
+      {videoOpen && videoSrc ? (
+        <VideoModal
+          src={videoSrc}
+          title={title}
+          onClose={() => setVideoOpen(false)}
+        />
       ) : null}
-    </div>
+    </>
   )
 }
 
@@ -148,7 +339,7 @@ export function AttachmentList({
   const rest = attachments.length - shown.length
 
   return (
-    <div className={cn('flex flex-col', compact ? 'gap-1' : 'gap-1.5')}>
+    <div className={cn('flex flex-col', compact ? 'gap-1' : 'gap-2')}>
       {shown.map((a, i) => (
         <AttachmentCard
           key={a.id || `${a.kind}-${i}`}

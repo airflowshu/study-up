@@ -20,6 +20,7 @@ class Attachment {
     this.name = '',
     this.size = 0,
     this.mime = '',
+    this.duration = 0,
     this.url = '',
     this.title = '',
     this.desc = '',
@@ -51,6 +52,9 @@ class Attachment {
   /// 上传时用的 MIME，决定卡片图标
   final String mime;
 
+  /// 仅视频（可选）：时长秒数，0 表示未知（不写入 JSON，保持与老版本完全兼容）
+  final int duration;
+
   /// 以下五个仅 link 用
   final String url;
   final String title;
@@ -61,6 +65,19 @@ class Attachment {
   bool get isFile => kind == 'file';
 
   bool get isLink => kind == 'link';
+
+  /// 是否为视频文件（沿用 kind='file' 以保持数据库与旧端 100% 兼容）。
+  bool get isVideo {
+    if (!isFile) return false;
+    final m = mime.toLowerCase();
+    if (m.startsWith('video/')) return true;
+    final target = (name.isNotEmpty ? name : key).toLowerCase();
+    return target.endsWith('.mp4') ||
+        target.endsWith('.mov') ||
+        target.endsWith('.webm') ||
+        target.endsWith('.m4v') ||
+        target.endsWith('.3gp');
+  }
 
   /// 还差一次上传：有本地文件，但云端还没有 key。
   bool get needsUpload => isFile && key.isEmpty && localPath.isNotEmpty;
@@ -74,6 +91,7 @@ class Attachment {
         if (name.isNotEmpty) 'name': name,
         if (size > 0) 'size': size,
         if (mime.isNotEmpty) 'mime': mime,
+        if (duration > 0) 'duration': duration,
         if (url.isNotEmpty) 'url': url,
         if (title.isNotEmpty) 'title': title,
         if (desc.isNotEmpty) 'desc': desc,
@@ -92,6 +110,7 @@ class Attachment {
         name: (m['name'] as String?) ?? '',
         size: (m['size'] as num?)?.toInt() ?? 0,
         mime: (m['mime'] as String?) ?? '',
+        duration: (m['duration'] as num?)?.toInt() ?? 0,
         url: (m['url'] as String?) ?? '',
         title: (m['title'] as String?) ?? '',
         desc: (m['desc'] as String?) ?? '',
@@ -106,6 +125,7 @@ class Attachment {
     String? name,
     int? size,
     String? mime,
+    int? duration,
     String? url,
     String? title,
     String? desc,
@@ -120,6 +140,7 @@ class Attachment {
         name: name ?? this.name,
         size: size ?? this.size,
         mime: mime ?? this.mime,
+        duration: duration ?? this.duration,
         url: url ?? this.url,
         title: title ?? this.title,
         desc: desc ?? this.desc,

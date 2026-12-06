@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/date_symbol_data_local.dart';
 
 import 'app.dart';
 import 'core/boot_trace.dart';
+import 'data/cloud/cloud_api.dart';
 import 'data/cloud/update_service.dart';
 import 'data/local_db.dart';
 import 'data/repository.dart';
@@ -79,6 +82,9 @@ Future<void> _bootstrap() async {
     // 绝不阻塞启动；冷启动点击推送打开时在此阶段捕获目标作业。
     await state.initPush();
     bootMark('push init done');
+
+    // 预热存储配置（拿 COS 公网前缀）：不阻塞启动，视频流式播放时直接命中 COS。
+    unawaited(CloudApi.instance.loadStorageConfig());
 
     // 版本号先读出来：设置页和孩子端「我的」都要显示，
     // 晚读会让这两处先闪一下占位符。

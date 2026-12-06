@@ -377,15 +377,53 @@ class CloudClient {
     return this.asList<T>(res)
   }
 
+  /** 用 XHR 发上传请求，以便给大视频提供实时上传进度（fetch 无法监听上行进度）。 */
+  private putViaXhr(
+    method: 'PUT' | 'POST',
+    url: string,
+    headers: Record<string, string>,
+    blob: Blob,
+    onProgress: (pct: number) => void,
+    fallbackMsg: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open(method, url, true)
+      for (const [k, v] of Object.entries(headers)) {
+        xhr.setRequestHeader(k, v)
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)))
+        }
+      }
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(100)
+          resolve()
+        } else {
+          reject(new ApiError(fallbackMsg, xhr.status, xhr.responseText))
+        }
+      }
+      xhr.onerror = () => reject(new ApiError('网络不稳定，上传失败，请重试'))
+      xhr.ontimeout = () => reject(new ApiError('上传超时，请重试'))
+      xhr.send(blob)
+    })
+  }
+
   /**
-   * 上传一张图，key 形如 `f/<familyId>/homework/<作业id>/<slot>.jpg`。
+   * 上传媒体或附件，key 形如 `f/<familyId>/homework/<作业id>/<slot>.<ext>`。
    *
    * 优先直传 COS：向服务端换一个限定了 key 的 PUT 预签名 URL，然后浏览器直连 COS。
    * 这样上传不经过 Cloudflare 隧道（隧道落洛杉矶，上行只有几十 KB/s）。
    * 服务端没配 COS 时 presign 会返回 501，这时退回本站通道，行为与改造前一致。
    */
-  async uploadImage(key: string, blob: Blob): Promise<void> {
-    const contentType = blob.type || 'image/jpeg'
+  async uploadImage(
+    key: string,
+    blob: Blob,
+    onProgress?: (pct: number) => void,
+  ): Promise<void> {
+    const contentType = (blob.type || 'image/jpeg').split(';')[0]!.trim().toLowerCase()
 
     let presigned: { upload_url: string; headers?: Record<string, string> } | null = null
     try {
@@ -400,15 +438,37 @@ class CloudClient {
     }
 
     if (presigned) {
+      // 这里绝不能带 Authorization：COS 只认预签名，多一个头反而会签不上
+      const headers = presigned.headers ?? { 'Content-Type': contentType }
+      if (onProgress) {
+        await this.putViaXhr('PUT', presigned.upload_url, headers, blob, onProgress, '文件上传失败，请重试')
+        return
+      }
       const put = await fetch(presigned.upload_url, {
         method: 'PUT',
-        // 这里绝不能带 Authorization：COS 只认预签名，多一个头反而会签不上
-        headers: presigned.headers ?? { 'Content-Type': contentType },
+        headers,
         body: blob,
       })
       if (!put.ok) {
-        throw new ApiError('图片上传失败，请重试', put.status, await put.text())
+        throw new ApiError('文件上传失败，请重试', put.status, await put.text())
       }
+      return
+    }
+
+    if (onProgress) {
+      await this.ensureToken()
+      await this.putViaXhr(
+        'POST',
+        `${BASE_URL}/v1/storages/object/homework/${key}`,
+        {
+          Authorization: `Bearer ${this.token}`,
+          'x-device-id': deviceId(),
+          'Content-Type': contentType,
+        },
+        blob,
+        onProgress,
+        '文件上传失败，请重试',
+      )
       return
     }
 

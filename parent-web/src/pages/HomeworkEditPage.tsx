@@ -9,6 +9,7 @@ import {
 } from 'react'
 import {
   ArrowLeft,
+  Film,
   ImagePlus,
   Link2,
   Loader2,
@@ -21,10 +22,14 @@ import {
   fetchHomeworkById,
   fetchLinkPreview,
   MAX_ATTACHMENT_BYTES,
+  MAX_VIDEO_BYTES,
   newId,
   saveHomework,
   uploadHomeworkFile,
   uploadHomeworkImage,
+  uploadHomeworkVideo,
+  VIDEO_EXT_RE,
+  videoMetaOf,
 } from '@/lib/api'
 import { imageUrl } from '@/components/image'
 import { fullDate, friendlyDate, todayStr, addDays } from '@/lib/date'
@@ -59,7 +64,7 @@ import {
 import { RichBodyView } from '@/components/RichBodyView'
 import { AttachmentCard, AttachmentList } from '@/components/AttachmentCard'
 import { cn } from '@/lib/cn'
-import type { Attachment, Homework } from '@/lib/types'
+import { isVideoAttachment, type Attachment, type Homework } from '@/lib/types'
 
 interface EditImage {
   uid: string
@@ -72,10 +77,38 @@ interface EditImage {
   slot: string
 }
 
-/** 附件在编辑页的临时状态：多了「传没传完」和本地 File，存库前要剔掉。 */
+/** 附件在编辑页的临时状态：多了「传没传完」、上传进度、本地预览地址与本地 File，存库前要剔掉。 */
 interface EditAttachment extends Attachment {
   upload: 'pending' | 'done' | 'failed'
   file?: File
+  previewUrl?: string
+  progress?: number
+}
+
+/** 轻量探测本地视频时长（秒）。探测失败或浏览器不支持编码时返回 0，绝不阻断上传。 */
+function probeVideoDuration(blobUrl: string): Promise<number> {
+  return new Promise((resolve) => {
+    const v = document.createElement('video')
+    v.preload = 'metadata'
+    v.muted = true
+    const done = (sec: number) => {
+      v.onloadedmetadata = null
+      v.onerror = null
+      v.removeAttribute('src')
+      v.load()
+      resolve(Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 0)
+    }
+    const timer = window.setTimeout(() => done(0), 5000)
+    v.onloadedmetadata = () => {
+      window.clearTimeout(timer)
+      done(v.duration)
+    }
+    v.onerror = () => {
+      window.clearTimeout(timer)
+      done(0)
+    }
+    v.src = blobUrl
+  })
 }
 
 /**
@@ -141,6 +174,8 @@ export function HomeworkEditPage({
   const taRef = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const docRef = useRef<HTMLInputElement>(null)
+  const videoRef = useRef<HTMLInputElement>(null)
+  const blobUrlsRef = useRef<Set<string>>(new Set())
 
   const [loading, setLoading] = useState(!isNew)
   const [saving, setSaving] = useState(false)
@@ -163,10 +198,15 @@ export function HomeworkEditPage({
 
   // blob URL 用完要回收，否则长会话会一直攒内存
   useEffect(() => {
+    const urls = blobUrlsRef.current
     return () => {
       for (const im of images) {
         if (im.preview.startsWith('blob:')) URL.revokeObjectURL(im.preview)
       }
+      for (const u of urls) {
+        URL.revokeObjectURL(u)
+      }
+      urls.clear()
     }
     // 只在卸载时回收
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -408,7 +448,15 @@ export function HomeworkEditPage({
     e.preventDefault()
     setDragging(false)
     const files = Array.from(e.dataTransfer.files)
-    if (files.length) attachFiles(files)
+    if (!files.length) return
+    const imgs = files.filter((f) => f.type.startsWith('image/'))
+    const vids = files.filter(
+      (f) => f.type.startsWith('video/') || VIDEO_EXT_RE.test(f.name),
+    )
+    const docs = files.filter((f) => /\.(pdf|docx)$/i.test(f.name))
+    if (imgs.length) attachFiles(imgs)
+    if (vids.length) addVideos(vids)
+    if (docs.length) addDocuments(docs)
   }
 
   const removeImage = (idx: number) => {
@@ -427,23 +475,48 @@ export function HomeworkEditPage({
     void uploadOne(item)
   }
 
-  /** 传一个附件。失败就留在列表里标红，家长能重试或删掉 —— 不能静默丢弃。 */
+  /** 传一个附件（文档或视频）。失败就留在列表里标红，家长能重试或删掉 —— 不能静默丢弃。 */
   const uploadDoc = useCallback(
     async (item: EditAttachment) => {
       if (!family || !item.file) return
+      const onProgress = (pct: number) => {
+        setAttachments((prev) =>
+          prev.map((x) => (x.id === item.id ? { ...x, progress: pct } : x)),
+        )
+      }
       try {
-        const key = await uploadHomeworkFile(
-          family.id,
-          homeworkId.current,
-          item.id,
-          item.file,
-        )
+        const key = isVideoAttachment(item)
+          ? await uploadHomeworkVideo(
+              family.id,
+              homeworkId.current,
+              item.id,
+              item.file,
+              onProgress,
+            )
+          : await uploadHomeworkFile(
+              family.id,
+              homeworkId.current,
+              item.id,
+              item.file,
+              onProgress,
+            )
         setAttachments((prev) =>
-          prev.map((x) => (x.id === item.id ? { ...x, key, upload: 'done' } : x)),
+          prev.map((x) =>
+            x.id === item.id ? { ...x, key, upload: 'done', progress: 100 } : x,
+          ),
         )
-      } catch {
+      } catch (e) {
+        console.error('[附件上传失败]', {
+          id: item.id,
+          name: item.name,
+          mime: item.mime,
+          size: item.size,
+          error: e,
+        })
         setAttachments((prev) =>
-          prev.map((x) => (x.id === item.id ? { ...x, upload: 'failed' } : x)),
+          prev.map((x) =>
+            x.id === item.id ? { ...x, upload: 'failed', progress: undefined } : x,
+          ),
         )
       }
     },
@@ -484,6 +557,7 @@ export function HomeworkEditPage({
       site: '',
       image: '',
       upload: 'pending',
+      progress: 0,
       file,
     }))
     setAttachments((prev) => [...prev, ...created])
@@ -491,8 +565,70 @@ export function HomeworkEditPage({
     for (const item of created) void uploadDoc(item)
   }
 
+  /**
+   * 加视频。直传腾讯云 COS，选完立即开始传并展示上传百分比，同时支持本地即时预览播放。
+   */
+  const addVideos = (files: File[]) => {
+    const vids = files.filter(
+      (f) => f.type.startsWith('video/') || VIDEO_EXT_RE.test(f.name),
+    )
+    if (!vids.length) {
+      toast.error('只支持 MP4 / MOV / WebM / M4V / 3GP 视频')
+      return
+    }
+    const big = vids.filter((f) => f.size > MAX_VIDEO_BYTES)
+    if (big.length) {
+      toast.error(`${big.map((f) => f.name).join('、')} 超过 100 MB，没加上`)
+    }
+    const ok = vids.filter((f) => f.size <= MAX_VIDEO_BYTES)
+    if (!ok.length) return
+
+    const created: EditAttachment[] = ok.map((file) => {
+      const { mime } = videoMetaOf(file)
+      const previewUrl = URL.createObjectURL(file)
+      blobUrlsRef.current.add(previewUrl)
+      return {
+        id: newId().replace(/-/g, ''),
+        kind: 'file',
+        key: '',
+        name: file.name,
+        size: file.size,
+        mime,
+        url: '',
+        title: '',
+        desc: '',
+        site: '',
+        image: '',
+        upload: 'pending',
+        progress: 0,
+        previewUrl,
+        file,
+      }
+    })
+    setAttachments((prev) => [...prev, ...created])
+    setDirty(true)
+    for (const item of created) {
+      void uploadDoc(item)
+      if (item.previewUrl) {
+        void probeVideoDuration(item.previewUrl).then((dur) => {
+          if (dur <= 0) return
+          setAttachments((prev) =>
+            prev.map((x) => (x.id === item.id ? { ...x, duration: dur } : x)),
+          )
+        })
+      }
+    }
+  }
+
   const removeAttachment = (index: number) => {
-    setAttachments((prev) => prev.filter((_, i) => i !== index))
+    setAttachments((prev) => {
+      const target = prev[index]
+      if (target?.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl)
+        blobUrlsRef.current.delete(target.previewUrl)
+      }
+      return prev.filter((_, i) => i !== index)
+    })
     setDirty(true)
   }
 
@@ -502,7 +638,9 @@ export function HomeworkEditPage({
       return
     }
     setAttachments((prev) =>
-      prev.map((x) => (x.id === item.id ? { ...x, upload: 'pending' } : x)),
+      prev.map((x) =>
+        x.id === item.id ? { ...x, upload: 'pending', progress: 0 } : x,
+      ),
     )
     void uploadDoc(item)
   }
@@ -598,7 +736,7 @@ export function HomeworkEditPage({
           subject: finalSubject,
           content,
           imageKeys: images.map((i) => i.key),
-          // 编辑态字段（upload / file）不能进库，显式挑一遍
+          // 编辑态字段（upload / file / previewUrl / progress）不能进库，显式挑一遍
           attachments: attachments.map((a) => ({
             id: a.id,
             kind: a.kind,
@@ -606,6 +744,7 @@ export function HomeworkEditPage({
             name: a.name,
             size: a.size,
             mime: a.mime,
+            ...(a.duration && a.duration > 0 ? { duration: a.duration } : {}),
             url: a.url,
             title: a.title,
             desc: a.desc,
@@ -950,16 +1089,24 @@ export function HomeworkEditPage({
               </div>
             ) : null}
 
-            {/* 附件与链接 */}
+            {/* 附件、视频与链接 */}
             <div className="flex flex-col gap-2">
               <div className="flex items-baseline justify-between">
                 <label className="text-[13px] font-medium text-fg">
-                  附件与链接
+                  附件、视频与链接
                 </label>
                 <span className="text-[11px] text-subtle">统一排在图片之后</span>
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<Film className="size-3.5" />}
+                  onClick={() => videoRef.current?.click()}
+                >
+                  添加视频
+                </Button>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -976,6 +1123,17 @@ export function HomeworkEditPage({
                 >
                   添加链接
                 </Button>
+                <input
+                  ref={videoRef}
+                  type="file"
+                  accept="video/mp4,video/quicktime,video/webm,video/x-m4v,video/3gpp,.mp4,.mov,.webm,.m4v,.3gp"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    addVideos(Array.from(e.target.files ?? []))
+                    e.target.value = ''
+                  }}
+                />
                 <input
                   ref={docRef}
                   type="file"
@@ -995,6 +1153,8 @@ export function HomeworkEditPage({
                     <div key={a.id} className="relative">
                       <AttachmentCard
                         attachment={a}
+                        previewUrl={a.previewUrl}
+                        progress={a.upload === 'pending' ? a.progress : undefined}
                         onRemove={() => removeAttachment(i)}
                       />
                       {a.upload === 'pending' ? (
@@ -1015,8 +1175,8 @@ export function HomeworkEditPage({
               ) : null}
 
               <span className="text-[11px] text-subtle">
-                支持 PDF、DOCX（单个不超过 20 MB）和网页链接。附件排在图片下方，
-                孩子点开时用手机上的应用打开。
+                支持视频 MP4/MOV/WebM（单个不超过 100 MB）、PDF/DOCX（不超过 20 MB）和网页链接。
+                视频直传腾讯云 COS，点击即可在线播放。
               </span>
             </div>
 

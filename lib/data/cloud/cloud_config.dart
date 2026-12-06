@@ -22,9 +22,23 @@ class CloudConfig {
   /// 表数据接口根地址
   static String get restUrl => '$baseUrl/v1/rdb/rest';
 
+  /// 腾讯云 COS 公网前缀（由服务端 `/v1/storage/config` 运行期下发）。
+  /// 配齐时视频等大媒体直接连 COS 播放，绕开 Cloudflare 隧道 302 跳转延迟。
+  static String? storageBase;
+
   /// 图片直链。服务端公开读，不签名、不带 token，靠 key 里的 UUID 不可枚举防扫。
   static String imageUrl(String key) =>
       '$baseUrl/v1/storages/object/$bucket/$key';
+
+  /// 媒体流式直链（优先直连 COS，未配置时回落到服务端 302 通道）。
+  static String mediaUrl(String key) {
+    final base = storageBase;
+    if (base != null && base.isNotEmpty) {
+      final encoded = key.split('/').map(Uri.encodeComponent).join('/');
+      return '$base/$encoded';
+    }
+    return imageUrl(key);
+  }
 
   /// 图片磁盘缓存的命名空间。
   ///

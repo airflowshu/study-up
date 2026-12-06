@@ -511,11 +511,14 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     return out;
   }
 
-  // ---------------- 附件与链接 ----------------
+  // ---------------- 附件、视频与链接 ----------------
 
-  /// 单个附件上限。和服务端 config.maxImageBytes 保持一致，
+  /// 单个文档附件上限。和服务端 config.maxImageBytes 保持一致，
   /// 在这里先拦一道，免得几十 MB 传上去才被拒。
   static const int _maxAttachmentBytes = 20 * 1024 * 1024;
+
+  /// 单个视频附件上限。和服务端 config.maxVideoBytes 保持一致（100 MB）。
+  static const int _maxVideoBytes = 100 * 1024 * 1024;
 
   String _mimeForExt(String ext) {
     switch (ext.toLowerCase()) {
@@ -524,9 +527,209 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       case '.docx':
         return 'application/vnd.openxmlformats-officedocument'
             '.wordprocessingml.document';
+      case '.mp4':
+        return 'video/mp4';
+      case '.mov':
+        return 'video/quicktime';
+      case '.webm':
+        return 'video/webm';
+      case '.m4v':
+        return 'video/x-m4v';
+      case '.3gp':
+        return 'video/3gpp';
       default:
         return 'application/octet-stream';
     }
+  }
+
+  /// 添加视频：支持相册选视频、现场录制、或从文件管理器选 MP4/MOV/WebM。
+  Future<void> _addVideo() async {
+    final wide = MediaQuery.sizeOf(context).width >= 600;
+    final choice = wide
+        ? await _askVideoSourceDialog()
+        : await _askVideoSourceSheet();
+    if (choice == null || !mounted) return;
+
+    if (choice == 'file') {
+      await _pickVideoFiles();
+      return;
+    }
+
+    XFile? picked;
+    try {
+      picked = await _picker.pickVideo(
+        source: choice == 'camera' ? ImageSource.camera : ImageSource.gallery,
+      );
+    } on PlatformException catch (e) {
+      _toast('打不开相机或相册：${e.message ?? e.code}');
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      final src = File(picked.path);
+      final size = await src.length();
+      if (size > _maxVideoBytes) {
+        if (mounted) {
+          setState(() => _busy = false);
+          _toast('视频超过 100 MB，请裁剪或压缩后再上传');
+        }
+        return;
+      }
+      final rawName = picked.name.trim().isNotEmpty
+          ? picked.name.trim()
+          : p.basename(picked.path);
+      var ext = p.extension(rawName).toLowerCase();
+      if (ext.isEmpty || _mimeForExt(ext) == 'application/octet-stream') {
+        ext = '.mp4';
+      }
+      final displayName =
+          p.extension(rawName).isEmpty ? '$rawName$ext' : rawName;
+
+      final dir = await getApplicationDocumentsDirectory();
+      final fileDir = Directory(p.join(dir.path, 'homework_files'));
+      if (!fileDir.existsSync()) fileDir.createSync(recursive: true);
+      final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+      await src.copy(target);
+
+      if (!mounted) return;
+      setState(() {
+        _attachments.add(Attachment(
+          kind: 'file',
+          id: const Uuid().v4().replaceAll('-', ''),
+          localPath: target,
+          name: displayName,
+          size: size,
+          mime: _mimeForExt(ext),
+        ));
+        _busy = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _toast('读取视频失败：$e');
+    }
+  }
+
+  Future<void> _pickVideoFiles() async {
+    FilePickerResult? res;
+    try {
+      res = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['mp4', 'mov', 'webm', 'm4v', '3gp'],
+        allowMultiple: true,
+      );
+    } catch (e) {
+      _toast('打不开文件选择器：$e');
+      return;
+    }
+    if (res == null || res.files.isEmpty || !mounted) return;
+
+    setState(() => _busy = true);
+    final dir = await getApplicationDocumentsDirectory();
+    final fileDir = Directory(p.join(dir.path, 'homework_files'));
+    if (!fileDir.existsSync()) fileDir.createSync(recursive: true);
+
+    final added = <Attachment>[];
+    var skipped = 0;
+    for (final f in res.files) {
+      if (f.size > _maxVideoBytes) {
+        skipped++;
+        continue;
+      }
+      try {
+        var ext = p.extension(f.name).toLowerCase();
+        if (ext.isEmpty || _mimeForExt(ext) == 'application/octet-stream') {
+          ext = '.mp4';
+        }
+        final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+        if (f.path != null) {
+          await File(f.path!).copy(target);
+        } else if (f.bytes != null) {
+          await File(target).writeAsBytes(f.bytes!, flush: true);
+        } else {
+          skipped++;
+          continue;
+        }
+        added.add(Attachment(
+          kind: 'file',
+          id: const Uuid().v4().replaceAll('-', ''),
+          localPath: target,
+          name: f.name,
+          size: f.size,
+          mime: _mimeForExt(ext),
+        ));
+      } catch (_) {
+        skipped++;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _attachments.addAll(added);
+      _busy = false;
+    });
+    if (skipped > 0) {
+      _toast('有 $skipped 个视频没加上：超过 100 MB 或读取失败');
+    }
+  }
+
+  Future<String?> _askVideoSourceDialog() {
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('添加视频'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.video_library_outlined),
+              title: const Text('从相册选择视频'),
+              onTap: () => Navigator.pop(ctx, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_outlined),
+              title: const Text('录制视频'),
+              onTap: () => Navigator.pop(ctx, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('从文件选择（MP4 / MOV / WebM）'),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<String?> _askVideoSourceSheet() {
+    return showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.video_library_outlined),
+              title: const Text('从相册选择视频'),
+              onTap: () => Navigator.pop(ctx, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_outlined),
+              title: const Text('录制视频'),
+              onTap: () => Navigator.pop(ctx, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('从文件选择（MP4 / MOV / WebM）'),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// 选 PDF / DOCX 并复制进 App 私有目录。
@@ -679,7 +882,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   /// 「2 个附件」这样的摘要。
   String get _attachmentStat {
-    if (_attachments.isEmpty) return 'PDF / DOCX / 链接';
+    if (_attachments.isEmpty) return '视频 / PDF / DOCX / 链接';
     return '${_attachments.length} 个';
   }
 
@@ -1178,7 +1381,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
         const SizedBox(height: AppSpace.md),
         SectionCard(
           index: 5,
-          title: '附件与链接',
+          title: '附件、视频与链接',
           trailing: Text(
             _attachmentStat,
             style: TextStyle(
@@ -1213,41 +1416,49 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
                   ),
                 const SizedBox(height: AppSpace.xs),
               ],
-              Row(
+              Wrap(
+                spacing: AppSpace.sm,
+                runSpacing: AppSpace.sm,
                 children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _busy ? null : _addFile,
-                      icon: const Icon(Icons.attach_file_rounded, size: 17),
-                      label: const Text('添加文件'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(0, 42),
-                        foregroundColor: AppColors.textPrimary,
-                        side: BorderSide(color: AppColors.border),
-                        textStyle: const TextStyle(fontSize: AppText.label),
-                      ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _addVideo,
+                    icon: const Icon(Icons.videocam_outlined, size: 17),
+                    label: const Text('添加视频'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 42),
+                      foregroundColor: AppColors.textPrimary,
+                      side: BorderSide(color: AppColors.border),
+                      textStyle: const TextStyle(fontSize: AppText.label),
                     ),
                   ),
-                  const SizedBox(width: AppSpace.sm),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _busy ? null : _addLink,
-                      icon: const Icon(Icons.link_rounded, size: 17),
-                      label: const Text('添加链接'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(0, 42),
-                        foregroundColor: AppColors.textPrimary,
-                        side: BorderSide(color: AppColors.border),
-                        textStyle: const TextStyle(fontSize: AppText.label),
-                      ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _addFile,
+                    icon: const Icon(Icons.attach_file_rounded, size: 17),
+                    label: const Text('添加文件'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 42),
+                      foregroundColor: AppColors.textPrimary,
+                      side: BorderSide(color: AppColors.border),
+                      textStyle: const TextStyle(fontSize: AppText.label),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _addLink,
+                    icon: const Icon(Icons.link_rounded, size: 17),
+                    label: const Text('添加链接'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 42),
+                      foregroundColor: AppColors.textPrimary,
+                      side: BorderSide(color: AppColors.border),
+                      textStyle: const TextStyle(fontSize: AppText.label),
                     ),
                   ),
                 ],
               ),
               const SizedBox(height: AppSpace.sm),
               Text(
-                '支持 PDF、DOCX（单个不超过 20 MB）和网页链接。'
-                '附件统一排在图片下方，孩子点开时用系统浏览器打开。',
+                '支持视频 MP4/MOV/WebM（单个不超过 100 MB）、PDF/DOCX（不超过 20 MB）和网页链接。'
+                '视频直传腾讯云 COS，孩子端可直接在线播放。',
                 style: TextStyle(
                   fontSize: AppText.caption,
                   height: 1.5,

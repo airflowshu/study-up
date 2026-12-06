@@ -20,8 +20,9 @@ export async function cosRoutes(app: FastifyInstance): Promise<void> {
   app.get('/v1/storage/config', async (_req, reply) => {
     return reply.send({
       image_base: cosImageBase(),
-      // 老客户端不认识这个字段，会继续用自己的默认路径，不影响
+      // 老客户端不认识这些字段，会继续用自己的默认路径与上限，不影响兼容
       max_image_bytes: config.maxImageBytes,
+      max_video_bytes: config.maxVideoBytes,
     })
   })
 
@@ -36,11 +37,12 @@ export async function cosRoutes(app: FastifyInstance): Promise<void> {
 
       const body = (req.body ?? {}) as { key?: unknown; content_type?: unknown }
       const rawKey = typeof body.key === 'string' ? body.key : ''
-      const contentType = typeof body.content_type === 'string' ? body.content_type : ''
+      const rawType = typeof body.content_type === 'string' ? body.content_type : ''
+      const contentType = rawType.split(';')[0]?.trim().toLowerCase() ?? ''
 
-      // 和其他上传通路共用白名单：图片、PDF、DOCX
+      // 和其他上传通路共用白名单：图片、PDF、DOCX、视频
       if (!config.allowedUploadMime.has(contentType)) {
-        throw badRequest('只支持图片 / PDF / DOCX')
+        throw badRequest('只支持图片 / PDF / DOCX / 视频（MP4 / MOV / WebM）')
       }
       if (!rawKey || rawKey.split('/').includes('..') || rawKey.startsWith('/')) {
         throw badRequest('key 不合法')
@@ -52,7 +54,8 @@ export async function cosRoutes(app: FastifyInstance): Promise<void> {
         throw forbidden('上传路径不属于当前家庭')
       }
 
-      const expiresIn = 900
+      // 大视频在家宽上上传耗时更久，给足 30 分钟有效期
+      const expiresIn = contentType.startsWith('video/') ? 1800 : 900
       // 图片 key 里的 slot 是「时间戳+随机串」，写一次就永不覆盖，
       // 所以可以给一整年的 immutable 缓存：孩子端反复看同一张图不再重复下载。
       const imageCache = 'public, max-age=31536000, immutable'

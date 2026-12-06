@@ -64,6 +64,8 @@ export async function buildApp(opts: BuildOptions = {}): Promise<FastifyInstance
     done(null, payload)
   }
   app.addContentTypeParser(/^image\//, passThrough)
+  // 视频流式透传：回退 NAS 中转时避免 415，且绝不把上百 MB 视频缓进内存
+  app.addContentTypeParser(/^video\//, passThrough)
   // 附件上传同理：PDF / DOCX 也必须按流处理。
   // 少注册这两个，Fastify 会在进入路由之前就返回 415 Unsupported Media Type，
   // 客户端只能看到一句和业务无关的框架报错。
@@ -77,13 +79,14 @@ export async function buildApp(opts: BuildOptions = {}): Promise<FastifyInstance
 
   // ---- 安全头 ----
   // 启用 COS 后必须把它加进 CSP：预签名直传是跨域 fetch（受 connect-src 管），
-  // COS 上的图片是跨域 <img>（受 img-src 管）。缺一条的表现分别是
-  // 上传报 "Failed to fetch"、图片裂成空白，且网络面板里看不到任何请求。
+  // COS 上的图片是跨域 <img>（受 img-src 管），视频是跨域 <video>（受 media-src 管）。
+  // 缺一条的表现分别是上传报 "Failed to fetch"、图片裂成空白、视频播不了且网络面板无请求。
   const cos = cosOrigin()
   const imgSrc = cos ? `'self' data: blob: ${cos}` : `'self' data: blob:`
+  const mediaSrc = cos ? `'self' data: blob: ${cos}` : `'self' data: blob:`
   const connectSrc = cos ? `'self' ${cos}` : `'self'`
   const csp =
-    `default-src 'self'; img-src ${imgSrc}; ` +
+    `default-src 'self'; img-src ${imgSrc}; media-src ${mediaSrc}; ` +
     `style-src 'self' 'unsafe-inline'; script-src 'self'; ` +
     `connect-src ${connectSrc}; object-src 'none'; base-uri 'self'; form-action 'self'`
 

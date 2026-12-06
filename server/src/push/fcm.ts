@@ -348,6 +348,17 @@ function hasRichMedia(hw: HomeworkRowForPush): boolean {
   return false
 }
 
+function hasVideoAttachment(hw: HomeworkRowForPush): boolean {
+  if (!Array.isArray(hw.attachments)) return false
+  return hw.attachments.some((item) => {
+    if (!item || typeof item !== 'object') return false
+    const a = item as Record<string, unknown>
+    const mime = typeof a['mime'] === 'string' ? a['mime'].toLowerCase() : ''
+    const name = typeof a['name'] === 'string' ? a['name'].toLowerCase() : ''
+    return mime.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp)$/.test(name)
+  })
+}
+
 function buildExcerpt(hw: HomeworkRowForPush): string {
   const cleaned = (hw.content ?? '')
     .replace(/\[图\d+\]/g, '')
@@ -356,6 +367,7 @@ function buildExcerpt(hw: HomeworkRowForPush): string {
   if (cleaned.length > 0) {
     return cleaned.length <= 60 ? cleaned : `${cleaned.slice(0, 60)}…`
   }
+  if (hasVideoAttachment(hw)) return '含视频，点击查看详情'
   return hasRichMedia(hw) ? '含图片或附件，点击查看详情' : '点击查看作业详情'
 }
 

@@ -51,6 +51,7 @@ function toAttachment(v: unknown): Attachment | null {
     name: str(r.name),
     size: num(r.size),
     mime: str(r.mime),
+    ...(num(r.duration) > 0 ? { duration: Math.round(num(r.duration)) } : {}),
     url: str(r.url),
     title: str(r.title),
     desc: str(r.desc),
@@ -71,6 +72,7 @@ function toCloudAttachment(a: Attachment): Record<string, unknown> {
   if (a.name) out.name = a.name
   if (a.size > 0) out.size = a.size
   if (a.mime) out.mime = a.mime
+  if (a.duration && a.duration > 0) out.duration = Math.round(a.duration)
   if (a.url) out.url = a.url
   if (a.title) out.title = a.title
   if (a.desc) out.desc = a.desc
@@ -325,6 +327,38 @@ export async function uploadHomeworkImage(
 /** 附件大小上限，和服务端 config.maxImageBytes 一致，先拦一道省得传完被拒。 */
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
+/** 视频大小上限，和服务端 config.maxVideoBytes 一致（100 MB）。 */
+export const MAX_VIDEO_BYTES = 100 * 1024 * 1024
+
+export const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|3gp)$/i
+
+const ALLOWED_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/x-m4v',
+  'video/3gpp',
+])
+
+export function videoMetaOf(file: File): { ext: string; mime: string } {
+  const name = file.name.toLowerCase()
+  const rawType = file.type.split(';')[0]!.trim().toLowerCase()
+  if (name.endsWith('.mov') || rawType === 'video/quicktime') {
+    return { ext: '.mov', mime: 'video/quicktime' }
+  }
+  if (name.endsWith('.webm') || rawType === 'video/webm') {
+    return { ext: '.webm', mime: 'video/webm' }
+  }
+  if (name.endsWith('.m4v') || rawType === 'video/x-m4v') {
+    return { ext: '.m4v', mime: 'video/x-m4v' }
+  }
+  if (name.endsWith('.3gp') || rawType === 'video/3gpp') {
+    return { ext: '.3gp', mime: 'video/3gpp' }
+  }
+  const mime = ALLOWED_VIDEO_MIMES.has(rawType) ? rawType : 'video/mp4'
+  return { ext: '.mp4', mime }
+}
+
 /**
  * 上传一个文档附件，返回云端 key。
  *
@@ -337,6 +371,7 @@ export async function uploadHomeworkFile(
   homeworkId: string,
   attachmentId: string,
   file: File,
+  onProgress?: (pct: number) => void,
 ): Promise<string> {
   const name = file.name.toLowerCase()
   const ext = name.endsWith('.docx') ? '.docx' : '.pdf'
@@ -345,7 +380,32 @@ export async function uploadHomeworkFile(
     : 'application/pdf'
   const key = `f/${familyId}/homework/${homeworkId}/att-${attachmentId}${ext}`
   // 个别浏览器给 File 的空 type，服务端白名单会直接拒，这里补齐
-  await cloud.uploadImage(key, file.type ? file : new Blob([file], { type: mime }))
+  await cloud.uploadImage(
+    key,
+    file.type ? file : new Blob([file], { type: mime }),
+    onProgress,
+  )
+  return key
+}
+
+/**
+ * 上传一个视频附件（直传腾讯云 COS），返回云端 key。
+ * 与文档复用同一个 `att-<id><ext>` 命名规则，服务端白名单校验 MIME。
+ */
+export async function uploadHomeworkVideo(
+  familyId: string,
+  homeworkId: string,
+  attachmentId: string,
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<string> {
+  const { ext, mime } = videoMetaOf(file)
+  const key = `f/${familyId}/homework/${homeworkId}/att-${attachmentId}${ext}`
+  const body =
+    file.type.split(';')[0]!.trim().toLowerCase() === mime
+      ? file
+      : new Blob([file], { type: mime })
+  await cloud.uploadImage(key, body, onProgress)
   return key
 }
 

@@ -39,12 +39,26 @@ export interface Attachment {
   /** 字节数，用来显示「2.6 MB」 */
   size: number
   mime: string
+  /** 仅视频（可选）：时长秒数，0 或未填表示未知 */
+  duration?: number
   /** 以下五个仅 link */
   url: string
   title: string
   desc: string
   site: string
   image: string
+}
+
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|3gp)$/i
+
+/** 判断一个附件是否为视频文件（与 Flutter 端 Attachment.isVideo 口径一致）。 */
+export function isVideoAttachment(
+  a: Pick<Attachment, 'kind' | 'mime' | 'name' | 'key'>,
+): boolean {
+  if (a.kind !== 'file') return false
+  if (a.mime && a.mime.toLowerCase().startsWith('video/')) return true
+  const target = a.name || a.key || ''
+  return VIDEO_EXT_RE.test(target)
 }
 
 export interface Homework {

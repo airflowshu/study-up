@@ -61,6 +61,16 @@ function contentTypeOf(key: string): string {
       return 'application/pdf'
     case 'docx':
       return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case 'mp4':
+      return 'video/mp4'
+    case 'm4v':
+      return 'video/x-m4v'
+    case 'mov':
+      return 'video/quicktime'
+    case 'webm':
+      return 'video/webm'
+    case '3gp':
+      return 'video/3gpp'
     case 'apk':
       return 'application/vnd.android.package-archive'
     default:
@@ -105,8 +115,8 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
     '/v1/storages/object/:bucket/*',
     {
       preHandler: requireAuth,
-      // 全局 1MB 是给 JSON 用的；图片这一条单独放宽
-      bodyLimit: config.maxImageBytes + 1024 * 1024,
+      // 全局 1MB 是给 JSON 用的；媒体上传按视频上限放宽，由处理函数按 MIME 精确区分 20MB / 100MB
+      bodyLimit: config.maxVideoBytes + 1024 * 1024,
     },
     async (req: FastifyRequest, reply: FastifyReply) => {
       const auth = req.auth
@@ -127,12 +137,15 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
       const declared = String(req.headers['content-type'] ?? '')
       const mime = declared.split(';')[0]?.trim().toLowerCase() ?? ''
       if (!config.allowedUploadMime.has(mime)) {
-        throw badRequest('只支持图片 / PDF / DOCX')
+        throw badRequest('只支持图片 / PDF / DOCX / 视频')
       }
 
+      const maxBytes = mime.startsWith('video/')
+        ? config.maxVideoBytes
+        : config.maxImageBytes
       const len = Number(req.headers['content-length'] ?? 0)
-      if (Number.isFinite(len) && len > config.maxImageBytes) {
-        throw tooLarge(`单个文件不能超过 ${Math.floor(config.maxImageBytes / 1048576)} MB`)
+      if (Number.isFinite(len) && len > maxBytes) {
+        throw tooLarge(`单个文件不能超过 ${Math.floor(maxBytes / 1048576)} MB`)
       }
 
       const target = join(root(), bucket, key)
@@ -142,13 +155,18 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
       if (!body) throw badRequest('没有收到文件内容')
 
       if (Buffer.isBuffer(body)) {
-        if (body.byteLength > config.maxImageBytes) throw tooLarge('文件太大')
+        if (body.byteLength > maxBytes) throw tooLarge('文件太大')
         await writeFile(target, body)
       } else {
         // 流式落盘：先写 .part 再 rename，避免断电留下半张图被当成完整图读出
         const tmp = `${target}.part`
         try {
           await pipeline(body, createWriteStream(tmp))
+          const written = (await stat(tmp)).size
+          if (written > maxBytes) {
+            await unlink(tmp).catch(() => undefined)
+            throw tooLarge(`单个文件不能超过 ${Math.floor(maxBytes / 1048576)} MB`)
+          }
           await rename(tmp, target)
         } catch (e) {
           await unlink(tmp).catch(() => undefined)

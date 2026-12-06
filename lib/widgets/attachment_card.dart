@@ -11,6 +11,7 @@ import '../core/utils.dart';
 import '../data/cloud/cloud_api.dart';
 import '../data/cloud/cloud_config.dart';
 import '../models/models.dart';
+import 'video_player_page.dart';
 
 /// 附件卡片：文件（PDF / DOCX）与链接两种形态。
 ///
@@ -86,7 +87,9 @@ class AttachmentCard extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                attachment.name.isEmpty ? '未命名文件' : attachment.name,
+                attachment.name.isEmpty
+                    ? (attachment.isVideo ? '未命名视频' : '未命名文件')
+                    : attachment.name,
                 maxLines: dense ? 1 : 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -109,9 +112,11 @@ class AttachmentCard extends StatelessWidget {
         ),
         const SizedBox(width: AppSpace.xs),
         Icon(
-          Icons.open_in_new_rounded,
-          size: 15,
-          color: AppColors.textTertiary,
+          attachment.isVideo
+              ? Icons.play_arrow_rounded
+              : Icons.open_in_new_rounded,
+          size: attachment.isVideo ? 19 : 15,
+          color: attachment.isVideo ? accent : AppColors.textTertiary,
         ),
       ],
     );
@@ -207,6 +212,7 @@ class AttachmentCard extends StatelessWidget {
       );
 
   IconData _fileIcon() {
+    if (attachment.isVideo) return Icons.play_circle_filled_rounded;
     final n = (attachment.name.isEmpty ? attachment.mime : attachment.name)
         .toLowerCase();
     if (n.contains('pdf')) return Icons.picture_as_pdf_rounded;
@@ -215,6 +221,7 @@ class AttachmentCard extends StatelessWidget {
   }
 
   Color _fileColor() {
+    if (attachment.isVideo) return AppColors.primary;
     final n = (attachment.name.isEmpty ? attachment.mime : attachment.name)
         .toLowerCase();
     if (n.contains('pdf')) return const Color(0xFFE5484D);
@@ -222,8 +229,14 @@ class AttachmentCard extends StatelessWidget {
     return AppColors.seed;
   }
 
-  /// 「PDF · 288 KB」。大小未知时只显示类型，不写「0 B」。
+  /// 「PDF · 288 KB」或「视频 · 01:25 · 18.4 MB」。大小未知时只显示类型，不写「0 B」。
   String _fileMeta() {
+    if (attachment.isVideo) {
+      final parts = <String>['视频'];
+      if (attachment.duration > 0) parts.add(formatClock(attachment.duration));
+      if (attachment.size > 0) parts.add(formatBytes(attachment.size));
+      return parts.join(' · ');
+    }
     final n = (attachment.name.isEmpty ? attachment.mime : attachment.name)
         .toLowerCase();
     final type = n.contains('pdf')
@@ -262,6 +275,20 @@ Future<void> openAttachment(BuildContext context, Attachment a) async {
       ok = false;
     }
     if (!ok && context.mounted) _toast(context, '打不开，检查一下手机里有没有浏览器');
+    return;
+  }
+
+  // 视频走应用内流式播放（不先把上百 MB 整包下到临时目录再唤起第三方）
+  if (a.isVideo) {
+    final hasLocal = a.localPath.isNotEmpty && File(a.localPath).existsSync();
+    if (!hasLocal && a.key.isEmpty) {
+      _toast(context, '这个视频还没同步到云端，等联网后再试');
+      return;
+    }
+    if (!context.mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => VideoPlayerPage(attachment: a)),
+    );
     return;
   }
 

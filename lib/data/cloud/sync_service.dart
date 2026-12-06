@@ -320,8 +320,8 @@ class SyncService extends ChangeNotifier {
         final ext = p.extension(a.localPath);
         final tag = a.id.isNotEmpty ? a.id : 'idx${hw.attachments.indexOf(a)}';
         final key = 'f/${hw.familyId}/homework/${hw.id}/att-$tag$ext';
-        final bytes = await file.readAsBytes();
-        await _api.uploadImage(key, bytes, _mimeOfAttachment(a));
+        // 流式直传（支持高达 100MB 的视频而不把整文件读进内存）
+        await _api.uploadFile(key, file, _mimeOfAttachment(a));
         out.add(a.copyWith(key: key));
       } catch (e) {
         debugPrint('upload attachment ${a.name} failed: $e');
@@ -333,7 +333,8 @@ class SyncService extends ChangeNotifier {
 
   /// 附件上传用的 MIME。优先用创建时记下的，老数据按扩展名兜底。
   String _mimeOfAttachment(Attachment a) {
-    if (a.mime.isNotEmpty) return a.mime;
+    final declared = a.mime.split(';').first.trim().toLowerCase();
+    if (declared.isNotEmpty) return declared;
     final name = a.name.isNotEmpty ? a.name : a.localPath;
     switch (p.extension(name).toLowerCase()) {
       case '.pdf':
@@ -341,6 +342,16 @@ class SyncService extends ChangeNotifier {
       case '.docx':
         return 'application/vnd.openxmlformats-officedocument'
             '.wordprocessingml.document';
+      case '.mp4':
+        return 'video/mp4';
+      case '.mov':
+        return 'video/quicktime';
+      case '.webm':
+        return 'video/webm';
+      case '.m4v':
+        return 'video/x-m4v';
+      case '.3gp':
+        return 'video/3gpp';
       default:
         return 'application/octet-stream';
     }

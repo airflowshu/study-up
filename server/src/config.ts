@@ -29,15 +29,21 @@ export const config = {
    */
   maxImageBytes: 20 * 1024 * 1024,
 
+  /**
+   * 单个视频附件上限 100MB。
+   * 手机录制的 1–3 分钟 1080p 讲解/示范视频通常在 20–80MB 之间；
+   * 视频走客户端直传腾讯云 COS，不占 NAS 内存与隧道带宽。
+   */
+  maxVideoBytes: 100 * 1024 * 1024,
+
   /** APK 上限。 */
   maxApkBytes: 200 * 1024 * 1024,
 
   /**
    * 允许上传的 MIME。
    *
-   * 作业正文除了图片，还支持 PDF 和 DOCX 附件（App 端 1.2 起）。
-   * 以前这个集合叫 allowedImageMime，只有四种图片——那会让附件上传
-   * 在服务端被直接拒掉，客户端只会看到一句「只支持 jpeg / png / webp / gif」。
+   * 作业正文除了图片，还支持 PDF / DOCX 文档与 MP4 / MOV / WebM / M4V / 3GP 视频。
+   * 以前这个集合叫 allowedImageMime，只有四种图片——漏加任何一种都会在服务端直接 400。
    */
   allowedUploadMime: new Set([
     'image/jpeg',
@@ -46,6 +52,11 @@ export const config = {
     'image/gif',
     'application/pdf',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'video/mp4',
+    'video/quicktime',
+    'video/webm',
+    'video/x-m4v',
+    'video/3gpp',
   ]),
 
   /**
