@@ -72,7 +72,7 @@ class LocalDb {
   /// 按当前 schema 打开库（首次建库走 onCreate，老库走 onUpgrade）。
   static Future<Database> _open(String path) {    return openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE children(
@@ -94,6 +94,8 @@ class LocalDb {
             images TEXT NOT NULL DEFAULT '',
             image_keys TEXT NOT NULL DEFAULT '',
             attachments TEXT NOT NULL DEFAULT '[]',
+            remind_at INTEGER,
+            remind_sent_at INTEGER,
             is_done INTEGER NOT NULL DEFAULT 0,
             done_at INTEGER,
             created_at INTEGER NOT NULL,
@@ -120,6 +122,7 @@ class LocalDb {
       // v2 → v3：加计时会话表。
       // v3 → v4：加 family_id 列 + 孩子删除墓碑表。
       // v4 → v5：加附件列（PDF/DOCX 文件与链接卡片的 JSON 数组）。
+      // v5 → v6：加定时二次提醒列（remind_at / remind_sent_at）。
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _addColumnIfMissing(
@@ -143,6 +146,10 @@ class LocalDb {
           await _addColumnIfMissing(
             db, 'homework', 'attachments', "TEXT NOT NULL DEFAULT '[]'",
           );
+        }
+        if (oldVersion < 6) {
+          await _addColumnIfMissing(db, 'homework', 'remind_at', 'INTEGER');
+          await _addColumnIfMissing(db, 'homework', 'remind_sent_at', 'INTEGER');
         }
       },
     );

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
-import { Check, Circle, Clock, ImageIcon, Pencil, Trash2, X } from 'lucide-react'
-import { fullDate, timeAgo } from '@/lib/date'
+import { Bell, Check, Circle, Clock, ImageIcon, Pencil, Trash2, X } from 'lucide-react'
+import { formatDateTimeSeconds, fullDate, timeAgo } from '@/lib/date'
 import { childColor, subjectColor } from '@/lib/subject'
 import { plainLength } from '@/lib/richBody'
 import { cn } from '@/lib/cn'
@@ -143,6 +143,18 @@ export function HomeworkDetailDrawer({
             </span>
             {homework.isDone && homework.doneAt ? (
               <span>完成于 {timeAgo(homework.doneAt)}</span>
+            ) : null}
+            {homework.remindAt ? (
+              <span className="inline-flex items-center gap-1 tabular-nums">
+                <Bell className="size-3" />
+                定时提醒 {formatDateTimeSeconds(homework.remindAt)}
+                {homework.isDone
+                  ? '（已完成，无需推送）'
+                  : homework.remindSentAt !== null &&
+                      homework.remindSentAt >= homework.remindAt
+                    ? `（已于 ${formatDateTimeSeconds(homework.remindSentAt)} 推送）`
+                    : '（待推送）'}
+              </span>
             ) : null}
           </div>
         </div>

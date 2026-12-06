@@ -160,6 +160,15 @@ class _HomeworkCardState extends State<HomeworkCard> {
                         enabled: false,
                       ),
                     ],
+                    if (widget.onToggleDone == null &&
+                        !done &&
+                        homework.remindAt != null) ...[
+                      const SizedBox(height: AppSpace.sm - 2),
+                      _RemindChip(
+                        remindAt: homework.remindAt!,
+                        remindSentAt: homework.remindSentAt,
+                      ),
+                    ],
                     if (homework.pendingSync) ...[
                       const SizedBox(height: AppSpace.sm - 2),
                       Row(
@@ -271,6 +280,55 @@ class _TimeChip extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 家长端卡片上的定时提醒胶囊：区分「待推送」与「已推送」。
+class _RemindChip extends StatelessWidget {
+  const _RemindChip({
+    required this.remindAt,
+    this.remindSentAt,
+  });
+
+  final int remindAt;
+  final int? remindSentAt;
+
+  @override
+  Widget build(BuildContext context) {
+    final sent = remindSentAt != null && remindSentAt! >= remindAt;
+    final color = sent ? AppColors.textTertiary : AppColors.primaryInk;
+    final bg = sent ? AppColors.surface2 : AppColors.primarySoft;
+    final label = sent
+        ? '已提醒 ${formatShortRemindTime(remindSentAt!)}'
+        : '定时提醒 ${formatShortRemindTime(remindAt)}';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(AppRadius.xs),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            sent
+                ? Icons.notifications_none_rounded
+                : Icons.notifications_active_outlined,
+            size: 12,
+            color: color,
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: AppText.caption,
+              fontWeight: FontWeight.w500,
+              color: color,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

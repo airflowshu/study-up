@@ -32,7 +32,11 @@ class PushHomeworkTarget {
     final homeworkId = (data['homework_id'] ?? '').toString().trim();
     if (homeworkId.isEmpty) return null;
     final type = (data['type'] ?? '').toString().trim();
-    if (type.isNotEmpty && type != 'homework_new') return null;
+    if (type.isNotEmpty &&
+        type != 'homework_new' &&
+        type != 'homework_remind') {
+      return null;
+    }
 
     return PushHomeworkTarget(
       homeworkId: homeworkId,

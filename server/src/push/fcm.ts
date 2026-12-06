@@ -24,6 +24,8 @@ const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
 const ANDROID_CHANNEL_ID = 'homework_new'
 /** 同一孩子同一天连发多科时的标题汇总窗口（15 分钟）。 */
 const MERGE_WINDOW_MS = 15 * 60 * 1000
+/** 超过该时长仍未触发的历史提醒不再补推，避免旧作业被取消勾选后突然冒出几天前的提醒。 */
+const REMINDER_MAX_STALE_MS = 24 * 60 * 60 * 1000
 
 export interface FcmCredentials {
   projectId: string
@@ -40,6 +42,7 @@ export interface FcmMessagePayload {
     }
     data: {
       type: 'homework_new'
+      event?: 'new' | 'reminder'
       homework_id: string
       child_id: string
       date: string
@@ -376,6 +379,57 @@ function collapseKeyOf(childId: string, date: string): string {
   return `hw_${digest}`
 }
 
+function reminderCollapseKeyOf(homeworkId: string): string {
+  const digest = createHash('sha1').update(homeworkId).digest('hex').slice(0, 16)
+  return `hw_rem_${digest}`
+}
+
+/**
+ * 构造单条作业的定时二次提醒 FCM 负载。
+ *
+ * - `data.type` 沿用 `'homework_new'` 并附带 `event: 'reminder'`：
+ *   已安装的旧版孩子端 App（v1.2.2+）无需升级即可识别点击跳转，直接打开对应作业详情；
+ * - Android `tag` 使用按作业独立的 `hw_remind:<id>`：既不会被早前的「新作业」通知静默吃掉提示音，
+ *   同一时刻设了多科提醒时也能各自独立展示。
+ */
+export function buildHomeworkReminderNotification(
+  hw: HomeworkRowForPush,
+  token: string,
+  today: string = todayDateKey(),
+): FcmMessagePayload {
+  const subject = (hw.subject || '作业').trim()
+  const dateSuffix = formatDateSuffix(hw.date, today)
+  const excerpt = buildExcerpt(hw)
+  return {
+    message: {
+      token,
+      notification: {
+        title: `作业提醒 · ${subject}${dateSuffix}`,
+        body: `记得完成：${excerpt}`,
+      },
+      data: {
+        type: 'homework_new',
+        event: 'reminder',
+        homework_id: hw.id,
+        child_id: hw.child_id,
+        date: hw.date,
+        subject,
+        merged_count: '1',
+      },
+      android: {
+        priority: 'HIGH',
+        ttl: '86400s',
+        collapse_key: reminderCollapseKeyOf(hw.id),
+        notification: {
+          channel_id: ANDROID_CHANNEL_ID,
+          tag: `hw_remind:${hw.id}`,
+          sound: 'default',
+        },
+      },
+    },
+  }
+}
+
 export function buildHomeworkNotification(
   latest: HomeworkRowForPush,
   recentRows: Array<{ id: string; subject: string }>,
@@ -573,5 +627,160 @@ export async function notifyNewHomeworks(
         '准备作业推送时出错',
       )
     }
+  }
+}
+
+/**
+ * 扫描并触发所有到点的作业定时提醒（原子认领，防重复推送）。
+ *
+ * 规则：
+ * - 未配置 FCM 凭据（且未注入测试 sender）时直接返回 0，不认领任何行；
+ * - 仅针对 `is_deleted = FALSE` 且 `is_done = FALSE` 的未完成作业；
+ *   孩子已打勾完成的作业不再打扰；
+ * - 超过 24 小时的陈旧提醒不补推；
+ * - 使用 `FOR UPDATE SKIP LOCKED` 原子写入 `remind_sent_at`，确保每条定时提醒最多推一次。
+ *   家长后续若把 `remind_at` 改成新的未来时间，PATCH 会自动清掉 `remind_sent_at`，即可再次触发。
+ *
+ * 返回本轮实际认领并处理的作业条数。
+ */
+export async function dispatchDueHomeworkReminders(
+  log?: FastifyBaseLogger,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  const creds = loadFcmCredentials()
+  const sender = customSender ?? (creds ? defaultSendFcm : null)
+  if (!sender) return 0
+
+  const effectiveCreds: FcmCredentials = creds ?? {
+    projectId: 'test-project',
+    clientEmail: 'test@example.com',
+    privateKey: '',
+  }
+
+  const minRemindMs = nowMs - REMINDER_MAX_STALE_MS
+  const claimed = await pool.query<HomeworkRowForPush>(
+    `UPDATE homework
+        SET remind_sent_at = $1
+      WHERE id IN (
+        SELECT id
+          FROM homework
+         WHERE remind_at IS NOT NULL
+           AND remind_at <= $1
+           AND remind_at >= $2
+           AND is_deleted = FALSE
+           AND is_done = FALSE
+           AND (remind_sent_at IS NULL OR remind_sent_at < remind_at)
+         ORDER BY remind_at ASC
+         LIMIT 50
+         FOR UPDATE SKIP LOCKED
+      )
+      RETURNING id, child_id, family_id, date, subject, content, images, attachments, created_at`,
+    [nowMs, minRemindMs],
+  )
+
+  if (claimed.rows.length === 0) return 0
+
+  const today = todayDateKey(new Date(nowMs))
+
+  for (const hw of claimed.rows) {
+    try {
+      const tokenRes = await pool.query<{ token: string }>(
+        `SELECT token FROM push_tokens WHERE family_id = $1 AND child_id = $2`,
+        [hw.family_id, hw.child_id],
+      )
+      if (tokenRes.rows.length === 0) continue
+
+      const staleTokens: string[] = []
+      let okCount = 0
+      await Promise.all(
+        tokenRes.rows.map(async ({ token }) => {
+          const payload = buildHomeworkReminderNotification(hw, token, today)
+          try {
+            const outcome = await sender(payload, effectiveCreds)
+            if (outcome.ok) {
+              okCount += 1
+            } else {
+              if (outcome.invalidToken) staleTokens.push(token)
+              log?.warn(
+                {
+                  homeworkId: hw.id,
+                  childId: hw.child_id,
+                  status: outcome.status,
+                  invalidToken: outcome.invalidToken ?? false,
+                  error: outcome.error,
+                },
+                '作业定时提醒 FCM 推送失败',
+              )
+            }
+          } catch (err) {
+            log?.warn(
+              { err, homeworkId: hw.id, childId: hw.child_id },
+              '作业定时提醒 FCM 推送异常',
+            )
+          }
+        }),
+      )
+
+      if (okCount > 0) {
+        log?.info(
+          {
+            homeworkId: hw.id,
+            childId: hw.child_id,
+            subject: hw.subject,
+            delivered: okCount,
+          },
+          '已触发作业定时提醒推送',
+        )
+      }
+
+      if (staleTokens.length > 0) {
+        await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [
+          staleTokens,
+        ])
+        log?.info({ count: staleTokens.length }, '已清理失效 FCM 令牌')
+      }
+    } catch (err) {
+      log?.warn(
+        { err, homeworkId: hw.id, childId: hw.child_id },
+        '处理作业定时提醒时出错',
+      )
+    }
+  }
+
+  return claimed.rows.length
+}
+
+/**
+ * 启动后台定时提醒调度循环（默认每 5 秒扫一次索引）。
+ * 返回停止函数，供优雅退出时清理定时器。
+ */
+export function startReminderScheduler(
+  log: FastifyBaseLogger,
+  intervalMs = 5_000,
+): () => void {
+  let stopped = false
+  let running = false
+
+  const tick = async () => {
+    if (stopped || running) return
+    running = true
+    try {
+      await dispatchDueHomeworkReminders(log)
+    } catch (err) {
+      log.warn({ err }, '作业定时提醒扫描出错')
+    } finally {
+      running = false
+    }
+  }
+
+  const kickoff = setTimeout(() => void tick(), 1_000)
+  const timer = setInterval(() => void tick(), intervalMs)
+  kickoff.unref?.()
+  timer.unref?.()
+
+  return () => {
+    stopped = true
+    clearTimeout(kickoff)
+    clearInterval(timer)
   }
 }

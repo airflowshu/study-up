@@ -69,6 +69,12 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   /// 附件与链接卡片。顺序即渲染顺序，统一排在图片之后，不参与正文内联。
   late List<Attachment> _attachments;
 
+  /// 可选：定时二次提醒。开启后按精确到分 `:00` 的时刻推送二次 FCM 提醒。
+  bool _remindEnabled = false;
+  DateTime? _remindAt;
+  int? _initialRemindAtMs;
+  int? _remindSentAtMs;
+
   /// 展示用的图片引用：本地有原图就用本地路径，否则用 `cloud:key`。
   /// 下标与 _images 一一对应，`[图N]` 的序号才不会错位。
   ///
@@ -131,6 +137,14 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     _images = [for (var i = 0; i < total; i++) i < local.length ? local[i] : ''];
     _imageKeys = [for (var i = 0; i < total; i++) i < keys.length ? keys[i] : ''];
     _attachments = List<Attachment>.from(e?.attachments ?? const []);
+    _initialRemindAtMs = e?.remindAt;
+    _remindSentAtMs = e?.remindSentAt;
+    if (e?.remindAt != null) {
+      _remindEnabled = true;
+      _remindAt = _minuteFloor(
+        DateTime.fromMillisecondsSinceEpoch(e!.remindAt!),
+      );
+    }
     // 老作业没有位置标记：补在末尾，图片看着和升级前一样，
     // 但从此每张图都能被拖到正文任意位置。
     _contentController.text = normalizeBody(e?.content ?? '', _images.length);
@@ -976,10 +990,24 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       _toast('正文超过 1000 字了，删掉一点再发');
       return;
     }
+    if (_remindEnabled) {
+      if (_remindAt == null) {
+        _toast('请选择定时提醒时间');
+        return;
+      }
+      if (_remindInPast) {
+        _toast('定时提醒时间需晚于当前时间，请调整或关闭提醒');
+        return;
+      }
+    }
 
     setState(() => _busy = true);
     final now = DateTime.now().millisecondsSinceEpoch;
     final existing = widget.existing;
+    final int? remindAtMs = _remindEnabled && _remindAt != null
+        ? _minuteFloor(_remindAt!).millisecondsSinceEpoch
+        : null;
+    final bool remindChanged = remindAtMs != _initialRemindAtMs;
 
     final hw = existing == null
         ? Homework(
@@ -994,6 +1022,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             images: _images,
             imageKeys: _imageKeys,
             attachments: _attachments,
+            remindAt: remindAtMs,
             isDone: false,
             createdAt: now,
             updatedAt: now,
@@ -1009,6 +1038,9 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             images: _images,
             imageKeys: _imageKeys,
             attachments: _attachments,
+            remindAt: remindAtMs,
+            clearRemindAt: remindAtMs == null,
+            clearRemindSentAt: remindChanged,
             updatedAt: now,
             pendingSync: true,
           );
@@ -1060,6 +1092,127 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       confirmText: '确定',
     );
     if (picked != null) setState(() => _date = picked);
+  }
+
+  // ---------------- 定时二次提醒 ----------------
+
+  DateTime _minuteFloor(DateTime dt) =>
+      DateTime(dt.year, dt.month, dt.day, dt.hour, dt.minute);
+
+  DateTime _defaultRemindDateTime() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final hwDay = DateTime(_date.year, _date.month, _date.day);
+    if (hwDay.isAfter(today)) {
+      return DateTime(hwDay.year, hwDay.month, hwDay.day, 19, 30);
+    }
+    final tonight = DateTime(today.year, today.month, today.day, 19, 30);
+    if (hwDay == today &&
+        tonight.isAfter(now.add(const Duration(minutes: 15)))) {
+      return tonight;
+    }
+    final plus30Ms = now.add(const Duration(minutes: 30)).millisecondsSinceEpoch;
+    final roundedMs = ((plus30Ms + 5 * 60000 - 1) ~/ (5 * 60000)) * (5 * 60000);
+    return _minuteFloor(DateTime.fromMillisecondsSinceEpoch(roundedMs));
+  }
+
+  bool get _remindUnchanged =>
+      _isEdit &&
+      _initialRemindAtMs != null &&
+      _remindEnabled &&
+      _remindAt != null &&
+      _minuteFloor(_remindAt!).millisecondsSinceEpoch == _initialRemindAtMs;
+
+  bool get _remindAlreadySent =>
+      _remindUnchanged &&
+      _remindSentAtMs != null &&
+      _initialRemindAtMs != null &&
+      _remindSentAtMs! >= _initialRemindAtMs!;
+
+  bool get _remindInPast =>
+      _remindEnabled &&
+      _remindAt != null &&
+      !_remindAlreadySent &&
+      _minuteFloor(_remindAt!).millisecondsSinceEpoch <=
+          DateTime.now().millisecondsSinceEpoch;
+
+  void _toggleRemind(bool enabled) {
+    setState(() {
+      _remindEnabled = enabled;
+      if (enabled && _remindAt == null) {
+        _remindAt = _defaultRemindDateTime();
+      }
+    });
+  }
+
+  void _applyRemindOffset(Duration offset) {
+    final rawMs = DateTime.now().add(offset).millisecondsSinceEpoch;
+    final ceilMinMs = ((rawMs + 60000 - 1) ~/ 60000) * 60000;
+    setState(() {
+      _remindEnabled = true;
+      _remindAt = _minuteFloor(DateTime.fromMillisecondsSinceEpoch(ceilMinMs));
+    });
+  }
+
+  void _applyRemindFixed(int addDays, int hour, int minute) {
+    final base = DateTime.now().add(Duration(days: addDays));
+    setState(() {
+      _remindEnabled = true;
+      _remindAt = DateTime(base.year, base.month, base.day, hour, minute);
+    });
+  }
+
+  Future<void> _pickRemindDate() async {
+    final current = _remindAt ?? _defaultRemindDateTime();
+    final now = DateTime.now();
+    final first = DateTime(now.year, now.month, now.day);
+    final initial = current.isBefore(first) ? first : current;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: first,
+      lastDate: first.add(const Duration(days: 365)),
+      helpText: '选择提醒日期',
+      cancelText: '取消',
+      confirmText: '确定',
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _remindEnabled = true;
+      _remindAt = DateTime(
+        picked.year,
+        picked.month,
+        picked.day,
+        current.hour,
+        current.minute,
+      );
+    });
+  }
+
+  Future<void> _pickRemindTime() async {
+    final current = _remindAt ?? _defaultRemindDateTime();
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: current.hour, minute: current.minute),
+      helpText: '选择提醒时间（秒固定为 00）',
+      cancelText: '取消',
+      confirmText: '确定',
+      builder: (ctx, child) => MediaQuery(
+        data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true),
+        child: child ?? const SizedBox.shrink(),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _remindEnabled = true;
+      _remindAt = DateTime(
+        current.year,
+        current.month,
+        current.day,
+        picked.hour,
+        picked.minute,
+      );
+    });
   }
 
   @override
@@ -1468,7 +1621,186 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             ],
           ),
         ),
+        const SizedBox(height: AppSpace.md),
+        SectionCard(
+          index: 6,
+          title: '定时二次提醒（可选）',
+          trailing: Switch.adaptive(
+            value: _remindEnabled,
+            onChanged: _busy ? null : _toggleRemind,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '到点再次向孩子端发送推送通知，提醒完成本条作业（已完成会自动跳过）。',
+                style: TextStyle(
+                  fontSize: AppText.caption,
+                  height: 1.5,
+                  color: AppColors.textTertiary,
+                ),
+              ),
+              if (_remindEnabled) ...[
+                const SizedBox(height: AppSpace.md),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpace.md,
+                    vertical: AppSpace.sm + 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surface2,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                    border: Border.all(
+                      color: _remindInPast
+                          ? AppColors.danger.withValues(alpha: 0.5)
+                          : AppColors.border,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.notifications_active_outlined,
+                        size: 18,
+                        color: _remindInPast
+                            ? AppColors.dangerInk
+                            : AppColors.primaryInk,
+                      ),
+                      const SizedBox(width: AppSpace.sm),
+                      Expanded(
+                        child: Text(
+                          _remindAt != null
+                              ? formatDateTimeSeconds(
+                                  _minuteFloor(_remindAt!).millisecondsSinceEpoch,
+                                )
+                              : 'yyyy-MM-dd HH:mm:00',
+                          style: TextStyle(
+                            fontSize: AppText.body,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textPrimary,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppSpace.sm),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _pickRemindDate,
+                        icon: const Icon(Icons.calendar_today_outlined, size: 15),
+                        label: Text(
+                          _remindAt != null ? dateKey(_remindAt!) : '选择日期',
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 42),
+                          foregroundColor: AppColors.textPrimary,
+                          side: BorderSide(color: AppColors.border),
+                          textStyle: const TextStyle(fontSize: AppText.label),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: AppSpace.sm),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _pickRemindTime,
+                        icon: const Icon(Icons.access_time_rounded, size: 16),
+                        label: Text(
+                          _remindAt != null
+                              ? '${formatTimeOfDay(_remindAt!.millisecondsSinceEpoch)}:00'
+                              : '选择时间',
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 42),
+                          foregroundColor: AppColors.textPrimary,
+                          side: BorderSide(color: AppColors.border),
+                          textStyle: const TextStyle(fontSize: AppText.label),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpace.sm),
+                Wrap(
+                  spacing: AppSpace.xs + 2,
+                  runSpacing: AppSpace.xs + 2,
+                  children: [
+                    _remindPresetChip(
+                      '10 分钟后',
+                      () => _applyRemindOffset(const Duration(minutes: 10)),
+                    ),
+                    _remindPresetChip(
+                      '30 分钟后',
+                      () => _applyRemindOffset(const Duration(minutes: 30)),
+                    ),
+                    _remindPresetChip(
+                      '1 小时后',
+                      () => _applyRemindOffset(const Duration(hours: 1)),
+                    ),
+                    _remindPresetChip(
+                      '今晚 19:30',
+                      () => _applyRemindFixed(0, 19, 30),
+                    ),
+                    _remindPresetChip(
+                      '明晚 19:30',
+                      () => _applyRemindFixed(1, 19, 30),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpace.sm),
+                if (_remindAlreadySent && _remindSentAtMs != null)
+                  Text(
+                    '已于 ${formatDateTimeSeconds(_remindSentAtMs!)} 推送过一次提醒；修改为新的未来时间后可再次触发。',
+                    style: TextStyle(
+                      fontSize: AppText.caption,
+                      color: AppColors.successInk,
+                    ),
+                  )
+                else if (_remindInPast)
+                  Text(
+                    '提醒时间已早于当前时间，请调整为未来时间或关闭开关。',
+                    style: TextStyle(
+                      fontSize: AppText.caption,
+                      color: AppColors.dangerInk,
+                    ),
+                  )
+                else if (_remindAt != null)
+                  Text(
+                    '将于 ${formatDateTimeSeconds(_minuteFloor(_remindAt!).millisecondsSinceEpoch)} 再次推送提醒。',
+                    style: TextStyle(
+                      fontSize: AppText.caption,
+                      color: AppColors.primaryInk,
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        ),
       ],
+    );
+  }
+
+  Widget _remindPresetChip(String label, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: _busy ? null : onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: AppColors.surface2,
+          borderRadius: BorderRadius.circular(AppRadius.xs),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: AppText.caption,
+            color: AppColors.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 
@@ -1540,6 +1872,26 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
                       const SizedBox(height: AppSpace.sm),
                       AttachmentList(attachments: _attachments, dense: true),
                     ],
+                  ],
+                  if (_remindEnabled && _remindAt != null) ...[
+                    const SizedBox(height: AppSpace.md),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.notifications_active_outlined,
+                          size: 13,
+                          color: AppColors.primaryInk,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '定时提醒：${formatDateTimeSeconds(_minuteFloor(_remindAt!).millisecondsSinceEpoch)}',
+                          style: TextStyle(
+                            fontSize: AppText.caption,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
                   ],
                 ],
               ),

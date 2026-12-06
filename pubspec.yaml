@@ -1,7 +1,7 @@
 name: homework_app
 description: "家庭作业 - 家长布置，孩子查看"
 publish_to: 'none'
-version: 1.2.3+15
+version: 1.2.4+16
 
 environment:
   sdk: ^3.6.2

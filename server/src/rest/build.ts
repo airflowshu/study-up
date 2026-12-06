@@ -239,6 +239,19 @@ export function buildUpdate(
     sets.push(`${q(key)} = ${bind(p, table, key, value)}`)
   }
 
+  // 家长修改或清空作业的定时提醒时间时，同步重置服务端发送记录；
+  // 若 remind_at 与原值相同（仅改了正文/附件），则保留已发送记录，防止误重推。
+  // PostgreSQL 对 SET 右侧表达式统一基于更新前的旧行求值，因此 IS DISTINCT FROM 比较的是旧值。
+  if (
+    table.name === 'homework' &&
+    Object.prototype.hasOwnProperty.call(patch, 'remind_at')
+  ) {
+    const nextRemind = patch['remind_at'] ?? null
+    sets.push(
+      `${q('remind_sent_at')} = CASE WHEN ${q('remind_at')} IS DISTINCT FROM ${p.add(nextRemind)}::bigint THEN NULL ELSE ${q('remind_sent_at')} END`,
+    )
+  }
+
   // family_id 一律强制回 token 的值，防止把行"搬"到别的家庭
   if (table.scope === 'family' && !sets.some((s) => s.startsWith('"family_id"'))) {
     sets.push(`${q('family_id')} = ${p.add(auth.familyId)}`)

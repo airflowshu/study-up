@@ -237,9 +237,40 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
               ),
             ),
           ],
+          if (widget.onEdit != null && _hw.remindAt != null) ...[
+            const SizedBox(height: AppSpace.sm),
+            Row(
+              children: [
+                Icon(
+                  Icons.notifications_active_outlined,
+                  size: 14,
+                  color: color,
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    _remindSummary(_hw),
+                    style: TextStyle(
+                      fontSize: AppText.caption,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  String _remindSummary(Homework hw) {
+    final base = '定时提醒 ${formatDateTimeSeconds(hw.remindAt!)}';
+    if (hw.isDone) return '$base（已完成，无需推送）';
+    if (hw.remindSentAt != null && hw.remindSentAt! >= hw.remindAt!) {
+      return '$base（已于 ${formatDateTimeSeconds(hw.remindSentAt!)} 推送）';
+    }
+    return '$base（待推送）';
   }
 
   /// 正文第一行当标题用（去掉 [图N] 标记），太长就截断。

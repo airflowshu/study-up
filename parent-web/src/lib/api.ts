@@ -95,6 +95,8 @@ function toHomework(r: Raw): Homework {
     content: str(r.content),
     imageKeys: keys,
     attachments: toAttachments(r.attachments),
+    remindAt: typeof r.remind_at === 'number' ? r.remind_at : null,
+    remindSentAt: typeof r.remind_sent_at === 'number' ? r.remind_sent_at : null,
     isDone: r.is_done === true,
     doneAt: typeof r.done_at === 'number' ? r.done_at : null,
     createdAt: num(r.created_at),
@@ -250,6 +252,8 @@ export async function saveHomework(
     images: draft.imageKeys,
     // 附件整坨存 JSON：结构固定、只在家长这边写，没必要拆表
     attachments: draft.attachments.map(toCloudAttachment),
+    // 可选定时二次提醒（毫秒时间戳，精确到分 :00）；null 表示未开启或已取消
+    remind_at: draft.remindAt ?? null,
     updated_at: now,
   }
 

@@ -94,6 +94,9 @@ export const TABLES: Record<string, TableDef> = {
       // 附件与链接卡片。形状：[{kind:'file'|'link', ...}]，见客户端 Attachment 模型。
       // 单独一列而不是塞进 images：两者语义不同，图片还要和正文 [图N] 按下标对齐。
       col('attachments', 'jsonb'),
+      // 定时二次提醒（家长可选，毫秒时间戳，精确到分 :00）；remind_sent_at 仅服务端写入。
+      col('remind_at', 'bigint'),
+      col('remind_sent_at', 'bigint'),
       col('is_done', 'bool'),
       col('done_at', 'bigint'),
       col('created_at', 'bigint'),
@@ -103,13 +106,13 @@ export const TABLES: Record<string, TableDef> = {
     read: {
       parent: [
         'id', 'child_id', 'family_id', 'date', 'subject', 'content',
-        'images', 'attachments', 'is_done', 'done_at', 'created_at',
-        'updated_at', 'is_deleted',
+        'images', 'attachments', 'remind_at', 'remind_sent_at',
+        'is_done', 'done_at', 'created_at', 'updated_at', 'is_deleted',
       ],
       child: [
         'id', 'child_id', 'family_id', 'date', 'subject', 'content',
-        'images', 'attachments', 'is_done', 'done_at', 'created_at',
-        'updated_at', 'is_deleted',
+        'images', 'attachments', 'remind_at', 'remind_sent_at',
+        'is_done', 'done_at', 'created_at', 'updated_at', 'is_deleted',
       ],
       anon: null,
     },
@@ -118,7 +121,7 @@ export const TABLES: Record<string, TableDef> = {
     write: {
       parent: [
         'id', 'child_id', 'family_id', 'date', 'subject', 'content',
-        'images', 'attachments', 'is_done', 'done_at', 'created_at',
+        'images', 'attachments', 'remind_at', 'is_done', 'done_at', 'created_at',
         'updated_at', 'is_deleted',
       ],
       child: ['is_done', 'done_at'],

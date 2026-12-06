@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
+  Bell,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -12,7 +13,15 @@ import {
   CalendarDays,
   Inbox,
 } from 'lucide-react'
-import { addDays, fullDate, friendlyDate, todayStr, weekday } from '@/lib/date'
+import {
+  addDays,
+  formatDateTimeSeconds,
+  formatShortRemindTime,
+  fullDate,
+  friendlyDate,
+  todayStr,
+  weekday,
+} from '@/lib/date'
 import { fetchHomework, softDeleteHomework } from '@/lib/api'
 import { plainText } from '@/lib/richBody'
 import { childColor, subjectColor } from '@/lib/subject'
@@ -339,6 +348,32 @@ export function HomeworkListPage({
                             )}
                             {h.isDone ? '已完成' : '未完成'}
                           </span>
+                          {h.remindAt && !h.isDone ? (
+                            (() => {
+                              const sent =
+                                h.remindSentAt !== null && h.remindSentAt >= h.remindAt
+                              return (
+                                <span
+                                  title={
+                                    sent
+                                      ? `已于 ${formatDateTimeSeconds(h.remindSentAt!)} 推送提醒`
+                                      : `将于 ${formatDateTimeSeconds(h.remindAt)} 再次推送提醒`
+                                  }
+                                  className={cn(
+                                    'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium tabular-nums',
+                                    sent
+                                      ? 'bg-surface-3 text-subtle'
+                                      : 'bg-primary-soft text-primary-soft-fg',
+                                  )}
+                                >
+                                  <Bell className="size-3" />
+                                  {sent
+                                    ? `已提醒 ${formatShortRemindTime(h.remindSentAt!)}`
+                                    : `提醒 ${formatShortRemindTime(h.remindAt)}`}
+                                </span>
+                              )
+                            })()
+                          ) : null}
                         </div>
 
                         <p className="mt-2 line-clamp-2 whitespace-pre-wrap break-words text-[14px] leading-6 text-fg">

@@ -9,6 +9,7 @@ import {
 } from 'react'
 import {
   ArrowLeft,
+  Bell,
   Film,
   ImagePlus,
   Link2,
@@ -32,7 +33,16 @@ import {
   videoMetaOf,
 } from '@/lib/api'
 import { imageUrl } from '@/components/image'
-import { fullDate, friendlyDate, todayStr, addDays } from '@/lib/date'
+import {
+  addDays,
+  defaultRemindSlot,
+  formatDateTimeSeconds,
+  friendlyDate,
+  fullDate,
+  parseRemindDateTime,
+  splitRemindMs,
+  todayStr,
+} from '@/lib/date'
 import {
   dropTrailingHoles,
   fillImageHoles,
@@ -189,6 +199,11 @@ export function HomeworkEditPage({
   const [text, setText] = useState('')
   const [images, setImages] = useState<EditImage[]>([])
   const [attachments, setAttachments] = useState<EditAttachment[]>([])
+  const [remindEnabled, setRemindEnabled] = useState(false)
+  const [remindDate, setRemindDate] = useState('')
+  const [remindTime, setRemindTime] = useState('')
+  const [initialRemindAt, setInitialRemindAt] = useState<number | null>(null)
+  const [remindSentAt, setRemindSentAt] = useState<number | null>(null)
   const [linkOpen, setLinkOpen] = useState(false)
   const [linkUrl, setLinkUrl] = useState('')
   const [linkBusy, setLinkBusy] = useState(false)
@@ -252,6 +267,18 @@ export function HomeworkEditPage({
             upload: a.kind === 'file' && !a.key ? 'failed' : 'done',
           })),
         )
+        setInitialRemindAt(hw.remindAt)
+        setRemindSentAt(hw.remindSentAt)
+        if (hw.remindAt) {
+          const slot = splitRemindMs(hw.remindAt)
+          setRemindEnabled(true)
+          setRemindDate(slot.date)
+          setRemindTime(slot.time)
+        } else {
+          setRemindEnabled(false)
+          setRemindDate('')
+          setRemindTime('')
+        }
       } catch (e) {
         if (alive) {
           setLoadError(e instanceof Error ? e.message : '加载失败')
@@ -705,6 +732,53 @@ export function HomeworkEditPage({
   ).length
   const pendingCount = pendingImageCount + pendingDocCount
 
+  const remindAtMs = useMemo(
+    () => (remindEnabled ? parseRemindDateTime(remindDate, remindTime) : null),
+    [remindEnabled, remindDate, remindTime],
+  )
+  const remindUnchanged =
+    !isNew && initialRemindAt !== null && remindAtMs === initialRemindAt
+  const remindAlreadySent =
+    remindUnchanged &&
+    remindSentAt !== null &&
+    initialRemindAt !== null &&
+    remindSentAt >= initialRemindAt
+  const remindInPast =
+    remindEnabled &&
+    remindAtMs !== null &&
+    !remindAlreadySent &&
+    remindAtMs <= Date.now()
+
+  const toggleRemind = () => {
+    if (!remindEnabled) {
+      if (!remindDate || !remindTime) {
+        const slot = defaultRemindSlot(date)
+        setRemindDate(slot.date)
+        setRemindTime(slot.time)
+      }
+      setRemindEnabled(true)
+    } else {
+      setRemindEnabled(false)
+    }
+    setDirty(true)
+  }
+
+  const applyRemindOffsetMinutes = (minutes: number) => {
+    const base = Math.ceil((Date.now() + minutes * 60_000) / 60_000) * 60_000
+    const slot = splitRemindMs(base)
+    setRemindEnabled(true)
+    setRemindDate(slot.date)
+    setRemindTime(slot.time)
+    setDirty(true)
+  }
+
+  const applyRemindFixed = (targetDate: string, targetTime: string) => {
+    setRemindEnabled(true)
+    setRemindDate(targetDate)
+    setRemindTime(targetTime)
+    setDirty(true)
+  }
+
   const save = async () => {
     if (!family) return
     if (!childId) {
@@ -723,6 +797,16 @@ export function HomeworkEditPage({
     if (pendingCount > 0) {
       toast.error(`还有 ${pendingCount} 个文件没传完，等一下再保存`)
       return
+    }
+    if (remindEnabled) {
+      if (remindAtMs === null) {
+        toast.error('请选择完整的定时提醒日期和时间')
+        return
+      }
+      if (!remindAlreadySent && remindAtMs <= Date.now()) {
+        toast.error('定时提醒时间需晚于当前时间，请调整或关闭提醒')
+        return
+      }
     }
 
     setSaving(true)
@@ -751,6 +835,7 @@ export function HomeworkEditPage({
             site: a.site,
             image: a.image,
           })),
+          remindAt: remindEnabled ? remindAtMs : null,
         },
         homeworkId.current,
         isNew,
@@ -1180,6 +1265,125 @@ export function HomeworkEditPage({
               </span>
             </div>
 
+            {/* 定时二次提醒（可选） */}
+            <div className="rounded-xl border border-line bg-surface p-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span
+                    className={cn(
+                      'flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors',
+                      remindEnabled
+                        ? 'bg-primary-soft text-primary-soft-fg'
+                        : 'bg-surface-2 text-subtle',
+                    )}
+                  >
+                    <Bell className="size-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[13px] font-medium text-fg">
+                        定时二次提醒
+                      </span>
+                      <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10.5px] text-subtle">
+                        可选
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] text-subtle">
+                      到点再次向孩子端发送推送通知，提醒完成本条作业（已完成会自动跳过）
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={remindEnabled}
+                  aria-label="开启定时二次提醒"
+                  onClick={toggleRemind}
+                  className={cn(
+                    'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
+                    remindEnabled
+                      ? 'border-primary bg-primary'
+                      : 'border-line-strong bg-surface-3',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'inline-block size-4 rounded-full bg-white shadow-xs transition-transform',
+                      remindEnabled ? 'translate-x-5.5' : 'translate-x-1',
+                    )}
+                  />
+                </button>
+              </div>
+
+              {remindEnabled ? (
+                <div className="mt-3.5 flex flex-col gap-2.5 border-t border-line pt-3">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_140px_auto] sm:items-center">
+                    <Input
+                      type="date"
+                      aria-label="提醒日期"
+                      value={remindDate}
+                      onChange={(e) => {
+                        setRemindDate(e.target.value)
+                        setDirty(true)
+                      }}
+                    />
+                    <Input
+                      type="time"
+                      step={60}
+                      aria-label="提醒时间"
+                      value={remindTime}
+                      onChange={(e) => {
+                        setRemindTime(e.target.value.slice(0, 5))
+                        setDirty(true)
+                      }}
+                    />
+                    <span className="inline-flex h-9 items-center rounded-lg border border-line bg-surface-2 px-3 font-mono text-[12px] text-muted tabular-nums">
+                      {remindAtMs !== null
+                        ? formatDateTimeSeconds(remindAtMs)
+                        : 'yyyy-MM-dd HH:mm:00'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-subtle">快捷设定：</span>
+                    {[
+                      { label: '10 分钟后', onClick: () => applyRemindOffsetMinutes(10) },
+                      { label: '30 分钟后', onClick: () => applyRemindOffsetMinutes(30) },
+                      { label: '1 小时后', onClick: () => applyRemindOffsetMinutes(60) },
+                      { label: '今晚 19:30', onClick: () => applyRemindFixed(todayStr(), '19:30') },
+                      {
+                        label: '明晚 19:30',
+                        onClick: () => applyRemindFixed(addDays(todayStr(), 1), '19:30'),
+                      },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={preset.onClick}
+                        className="rounded-md border border-line bg-surface-2 px-2 py-1 text-[11px] text-muted transition-colors hover:border-line-strong hover:text-fg"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {remindAlreadySent && remindSentAt !== null ? (
+                    <p className="text-[11.5px] text-success-fg">
+                      已于 {formatDateTimeSeconds(remindSentAt)} 推送过一次提醒；修改为新的未来时间后可再次触发。
+                    </p>
+                  ) : remindInPast ? (
+                    <p className="text-[11.5px] text-danger-fg">
+                      提醒时间已早于当前时间，请调整为未来时间或关闭开关。
+                    </p>
+                  ) : remindAtMs !== null ? (
+                    <p className="text-[11.5px] text-primary-soft-fg">
+                      将于 {formatDateTimeSeconds(remindAtMs)} 再次向孩子端推送提醒。
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
             {pendingCount > 0 ? (
               <p className="flex items-center gap-1.5 text-[12px] text-warning-fg">
                 <UploadCloud className="size-3.5" />
@@ -1221,6 +1425,14 @@ export function HomeworkEditPage({
             ) : null}
             {!text.trim() && images.length === 0 && attachments.length === 0 ? (
               <p className="text-[13px] text-subtle">写完内容，这里会实时显示</p>
+            ) : null}
+            {remindEnabled && remindAtMs !== null ? (
+              <div className="mt-3 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11.5px] text-muted">
+                <Bell className="size-3.5 text-primary" />
+                <span className="tabular-nums">
+                  定时提醒：{formatDateTimeSeconds(remindAtMs)}
+                </span>
+              </div>
             ) : null}
           </Card>
           <p className="mt-3 leading-5 text-[11px] text-subtle">

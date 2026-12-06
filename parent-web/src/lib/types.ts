@@ -74,6 +74,10 @@ export interface Homework {
   imageKeys: string[]
   /** 附件与链接，统一排在图片之后，不参与正文内联排版 */
   attachments: Attachment[]
+  /** 可选：定时二次提醒时间戳（毫秒，精确到分 :00）；null 表示未开启 */
+  remindAt: number | null
+  /** 服务端实际触发定时提醒的时间戳（毫秒，只读）；null 表示尚未触发 */
+  remindSentAt: number | null
   isDone: boolean
   doneAt: number | null
   createdAt: number
@@ -92,4 +96,5 @@ export interface HomeworkDraft {
   content: string
   imageKeys: string[]
   attachments: Attachment[]
+  remindAt: number | null
 }

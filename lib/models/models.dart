@@ -402,6 +402,12 @@ class Homework {
   /// 附件与链接卡片，渲染顺序即列表顺序，统一排在图片之后。
   /// 空列表 = 这条作业没有附件（所有老数据都是这种）。
   final List<Attachment> attachments;
+
+  /// 可选：定时二次提醒时刻（毫秒时间戳，精确到分 :00）；null 表示未设置。
+  final int? remindAt;
+
+  /// 服务端实际触发提醒的时刻（毫秒时间戳，只读）；null 表示尚未触发。
+  final int? remindSentAt;
   final bool isDone;
   final int? doneAt;
   final int createdAt;
@@ -419,6 +425,8 @@ class Homework {
     required this.images,
     this.imageKeys = const [],
     this.attachments = const [],
+    this.remindAt,
+    this.remindSentAt,
     required this.isDone,
     this.doneAt,
     required this.createdAt,
@@ -444,6 +452,8 @@ class Homework {
         'images': images.join('\u0001'),
         'image_keys': imageKeys.join('\u0001'),
         'attachments': Attachment.encodeList(attachments),
+        'remind_at': remindAt,
+        'remind_sent_at': remindSentAt,
         'is_done': isDone ? 1 : 0,
         'done_at': doneAt,
         'created_at': createdAt,
@@ -467,6 +477,8 @@ class Homework {
         images: _split(m['images']),
         imageKeys: _split(m['image_keys']),
         attachments: Attachment.parseList(m['attachments']),
+        remindAt: (m['remind_at'] as num?)?.toInt(),
+        remindSentAt: (m['remind_sent_at'] as num?)?.toInt(),
         isDone: (m['is_done'] as int) == 1,
         doneAt: m['done_at'] as int?,
         createdAt: m['created_at'] as int,
@@ -482,6 +494,10 @@ class Homework {
     List<String>? images,
     List<String>? imageKeys,
     List<Attachment>? attachments,
+    int? remindAt,
+    bool clearRemindAt = false,
+    int? remindSentAt,
+    bool clearRemindSentAt = false,
     bool? isDone,
     int? doneAt,
     bool clearDoneAt = false,
@@ -499,6 +515,9 @@ class Homework {
         images: images ?? this.images,
         imageKeys: imageKeys ?? this.imageKeys,
         attachments: attachments ?? this.attachments,
+        remindAt: clearRemindAt ? null : (remindAt ?? this.remindAt),
+        remindSentAt:
+            clearRemindSentAt ? null : (remindSentAt ?? this.remindSentAt),
         isDone: isDone ?? this.isDone,
         doneAt: clearDoneAt ? null : (doneAt ?? this.doneAt),
         createdAt: createdAt,

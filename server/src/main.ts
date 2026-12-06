@@ -3,6 +3,9 @@ import { config } from './config.js'
 import { pool } from './db/pool.js'
 import { migrate } from './db/migrate.js'
 import { buildApp } from './app.js'
+import { startReminderScheduler } from './push/fcm.js'
+
+let stopReminderScheduler: (() => void) | null = null
 
 async function main(): Promise<void> {
   const app = await buildApp()
@@ -15,11 +18,14 @@ async function main(): Promise<void> {
   }
 
   await app.listen({ port: config.port, host: '0.0.0.0' })
+  stopReminderScheduler = startReminderScheduler(app.log)
   app.log.info(`监听 ${config.port}，数据目录 ${config.dataDir}`)
 }
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`[main] 收到 ${signal}，准备退出`)
+  stopReminderScheduler?.()
+  stopReminderScheduler = null
   await pool.end().catch(() => undefined)
   process.exit(0)
 }

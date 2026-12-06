@@ -91,6 +91,32 @@ String formatTimeOfDay(int ms) {
       '${d.minute.toString().padLeft(2, '0')}';
 }
 
+/// 时刻（毫秒）→ `yyyy-MM-dd HH:mm:ss`（分钟对齐的定时提醒即 `yyyy-MM-dd HH:mm:00`）
+String formatDateTimeSeconds(int ms) {
+  final d = DateTime.fromMillisecondsSinceEpoch(ms);
+  final mo = d.month.toString().padLeft(2, '0');
+  final day = d.day.toString().padLeft(2, '0');
+  final h = d.hour.toString().padLeft(2, '0');
+  final mi = d.minute.toString().padLeft(2, '0');
+  final s = d.second.toString().padLeft(2, '0');
+  return '${d.year}-$mo-$day $h:$mi:$s';
+}
+
+/// 卡片上的紧凑定时提醒文案：`今天 19:30` / `明天 08:00` / `12-08 19:30`
+String formatShortRemindTime(int ms) {
+  final d = DateTime.fromMillisecondsSinceEpoch(ms);
+  final key = dateKey(d);
+  final hm = '${d.hour.toString().padLeft(2, '0')}:'
+      '${d.minute.toString().padLeft(2, '0')}';
+  final now = DateTime.now();
+  final today = dateKey(now);
+  if (key == today) return '今天 $hm';
+  final tomorrow = dateKey(now.add(const Duration(days: 1)));
+  if (key == tomorrow) return '明天 $hm';
+  return '${d.month.toString().padLeft(2, '0')}-'
+      '${d.day.toString().padLeft(2, '0')} $hm';
+}
+
 /// 向下取整到分钟，用于「日均」这类派生指标。
 int wholeMinutes(int seconds) => seconds ~/ 60;
 
