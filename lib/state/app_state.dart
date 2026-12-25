@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../data/cloud/push_service.dart';
 import '../data/cloud/sync_service.dart';
 import '../data/repository.dart';
 import '../models/models.dart';
+import 'study_timer.dart';
 
 enum Role { none, parent, child }
 
@@ -80,6 +82,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// 外观偏好，默认跟随系统。
   AppThemeMode themeMode = AppThemeMode.system;
 
+  /// 仅在主题模式或系统明暗变化时递增，供 `MaterialApp` 精细订阅，
+  /// 避免每次 `syncStamp++` / 网络抖动都重建整棵 `MaterialApp`。
+  final ValueNotifier<int> themeRevision = ValueNotifier<int>(0);
+
   /// 系统层面的亮度。跟随系统模式下由它决定实际用哪套配色。
   Brightness get _platformBrightness =>
       WidgetsBinding.instance.platformDispatcher.platformBrightness;
@@ -93,16 +99,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       };
 
   /// 把当前亮度同步到调色板和系统栏。必须在 notifyListeners 之前调用。
-  void _syncPalette() {
+  void _syncPalette({bool bumpTheme = false}) {
     AppColors.use(effectiveBrightness);
     applySystemOverlay();
+    if (bumpTheme) themeRevision.value++;
   }
 
   Future<void> setThemeMode(AppThemeMode mode) async {
     if (themeMode == mode) return;
     themeMode = mode;
     await _repo.writeMeta('theme_mode', mode.name);
-    _syncPalette();
+    _syncPalette(bumpTheme: true);
     notifyListeners();
   }
 
@@ -110,7 +117,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   void didChangePlatformBrightness() {
     // 跟随系统时才有反应；用户显式选了浅色/深色，系统怎么变都不该动。
     if (themeMode != AppThemeMode.system) return;
-    _syncPalette();
+    _syncPalette(bumpTheme: true);
     notifyListeners();
   }
 
@@ -119,7 +126,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   String? _activeChildId; // 家长端当前查看的孩子
   String? _loggedChildId; // 孩子端已登录的孩子
-  bool _isParentPreview = false; // 家长一键预览孩子端时不登记推送令牌
+  bool _isParentPreview = false; // 家长一键预览孩子端时不登记推送令牌、不计真实耗时
+
+  /// 是否处于家长端「预览孩子界面」模式。
+  bool get isParentPreview => _isParentPreview;
 
   // ---------------- FCM 推送意图 ----------------
 
@@ -217,15 +227,34 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   bool get hasFamily => family != null;
 
   Future<void> init() async {
-    family = await _repo.loadFamily();
-    children = await _repo.children();
-    final savedRole = await _repo.readMeta('role');
-    if (savedRole == 'parent') role = Role.parent;
-    if (savedRole == 'child') role = Role.child;
-    _activeChildId = await _repo.readMeta('active_child');
-    _loggedChildId = await _repo.readMeta('logged_child');
+    // 一次查出所有 meta，并与孩子列表并行读取，压缩冷启动数据库等待
+    final meta = await _repo.readAllMeta();
+    final rawFamily = meta['family'];
+    if (rawFamily != null && rawFamily.isNotEmpty) {
+      family = Family.fromMap(jsonDecode(rawFamily) as Map<String, Object?>);
+    }
+    children = await _repo.children(familyId: family?.id);
+
+    final savedRole = meta['role'];
+    final wasPreview = meta['parent_preview'] == '1';
+    if (wasPreview && family != null) {
+      // 上次在「预览孩子界面」时被系统杀掉：冷启动自动回到家长端，
+      // 防止家长手机永久卡成孩子身份并把 token 降权。
+      role = Role.parent;
+      _isParentPreview = false;
+      _loggedChildId = null;
+      await _repo.writeMeta('role', Role.parent.name);
+      await _repo.deleteMeta('parent_preview');
+      await _repo.deleteMeta('logged_child');
+    } else {
+      if (savedRole == 'parent') role = Role.parent;
+      if (savedRole == 'child') role = Role.child;
+      _loggedChildId = meta['logged_child'];
+    }
+    _activeChildId = meta['active_child'];
+
     // 外观偏好要在第一帧之前就定下来，否则启动瞬间会闪一下浅色
-    final savedTheme = await _repo.readMeta('theme_mode');
+    final savedTheme = meta['theme_mode'];
     themeMode = AppThemeMode.values.firstWhere(
       (m) => m.name == savedTheme,
       orElse: () => AppThemeMode.system,
@@ -348,12 +377,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   ///
   /// 刚同步成功过（5 秒内）就直接跳过：切前后台会连续触发 resumed，
   /// 不节流的话每次切回来都发一轮请求，纯属白耗流量。
+  /// 「网络恢复」或本地仍有待传数据时不受 5 秒节流限制。
   Future<void> _autoSync(String reason) async {
     if (_disposed || !ready) return;
     // SyncService 内部本身是串行队列，但同一条触发线重复插队没有意义
     if (SyncService.instance.phase == SyncPhase.syncing) return;
     final last = SyncService.instance.lastSuccess;
-    if (last != null && DateTime.now().difference(last).inSeconds < 5) {
+    final bypassThrottle =
+        reason == '网络恢复' || SyncService.instance.pendingCount > 0;
+    if (!bypassThrottle &&
+        last != null &&
+        DateTime.now().difference(last).inSeconds < 5) {
       _scheduleRetry();
       return;
     }
@@ -383,9 +417,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     _disposed = true;
     _retryTimer?.cancel();
     _connectivitySub?.cancel();
+    CloudApi.instance.onAuthLost = null;
     if (_autoSyncStarted) {
       WidgetsBinding.instance.removeObserver(this);
     }
+    themeRevision.dispose();
     super.dispose();
   }
 
@@ -403,8 +439,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       name: (auth.family['name'] ?? '') as String,
       createdAt: (auth.family['created_at'] as num?)?.toInt() ?? 0,
     );
+    if (family != null && family!.id != f.id) {
+      await _repo.clearAllLocalData();
+    }
     await _repo.saveFamily(f);
     family = f;
+    children = await _repo.children(familyId: f.id);
+    _activeChildId = null;
+    _loggedChildId = null;
     await setRole(Role.parent);
     notifyListeners();
     SyncService.instance.markFamilyDirty();
@@ -414,7 +456,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> setRole(Role r) async {
     role = r;
-    if (r != Role.child) _isParentPreview = false;
+    if (r != Role.child) {
+      _isParentPreview = false;
+      await _repo.deleteMeta('parent_preview');
+    }
     await _repo.writeMeta('role', r.name);
     notifyListeners();
     // 「家人端身份」和「云端会话」是分开存的：孩子端退出登录会把 token 清掉，
@@ -426,13 +471,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> selectChild(String childId) async {
+    if (_activeChildId == childId) return;
     _activeChildId = childId;
     await _repo.writeMeta('active_child', childId);
     notifyListeners();
+    // 切换孩子后立刻后台同步该孩子的最新作业与完成态
+    unawaited(syncNow());
   }
 
   Future<void> refreshChildren() async {
-    children = await _repo.children();
+    children = await _repo.children(familyId: family?.id);
     notifyListeners();
   }
 
@@ -446,7 +494,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
     await _repo.upsertChild(c);
-    children = await _repo.children();
+    children = await _repo.children(familyId: family!.id);
     _activeChildId ??= c.id;
     notifyListeners();
     SyncService.instance.markFamilyDirty();
@@ -455,7 +503,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> updateChild(Child child) async {
     await _repo.upsertChild(child);
-    children = await _repo.children();
+    children = await _repo.children(familyId: family?.id);
     notifyListeners();
     SyncService.instance.markFamilyDirty();
     unawaited(syncNow());
@@ -463,9 +511,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> removeChild(String id) async {
     await _repo.deleteChild(id);
-    children = await _repo.children();
+    children = await _repo.children(familyId: family?.id);
     SyncService.instance.markFamilyDirty();
-    if (_activeChildId == id) _activeChildId = children.isEmpty ? null : children.first.id;
+    if (_activeChildId == id) {
+      _activeChildId = children.isEmpty ? null : children.first.id;
+    }
     notifyListeners();
     unawaited(syncNow());
   }
@@ -494,6 +544,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         name: (auth.family['name'] ?? '') as String,
         createdAt: (auth.family['created_at'] as num?)?.toInt() ?? 0,
       );
+      if (family != null && family!.id != f.id) {
+        await _repo.clearAllLocalData();
+      }
       await _repo.saveFamily(f);
       family = f;
 
@@ -505,15 +558,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         createdAt: (auth.child!['created_at'] as num?)?.toInt() ?? 0,
       );
       await _repo.upsertChild(c);
-      children = await _repo.children();
+      children = await _repo.children(familyId: f.id);
 
       _loggedChildId = c.id;
       _isParentPreview = false;
+      await _repo.deleteMeta('parent_preview');
       await _repo.writeMeta('logged_child', c.id);
       role = Role.child;
       await _repo.writeMeta('role', Role.child.name);
       notifyListeners();
-      SyncService.instance.markFamilyDirty();
       unawaited(syncNow());
       unawaited(_syncPushRegistration());
       return LoginResult.ok;
@@ -527,15 +580,35 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> logoutChild() async {
+    await StudyTimer.instance.stop();
+
+    // 家长预览模式退出：直接回到家长端，绝不吊销家长会话也不注销推送
+    if (_isParentPreview) {
+      _isParentPreview = false;
+      _loggedChildId = null;
+      await _repo.deleteMeta('parent_preview');
+      await _repo.deleteMeta('logged_child');
+      role = Role.parent;
+      await _repo.writeMeta('role', Role.parent.name);
+      notifyListeners();
+      return;
+    }
+
+    // 先同步捕获并清空本地 token 再通知 UI 切换：
+    // 防止后台注销接口慢于用户快速重新登录，反手把新会话的 token 清掉。
+    final captured = await CloudApi.instance.captureAndClearSession();
     _loggedChildId = null;
     _isParentPreview = false;
     await _repo.deleteMeta('logged_child');
+    await _repo.deleteMeta('parent_preview');
     role = Role.none;
     await _repo.deleteMeta('role');
     notifyListeners();
-    // 退出前先解绑推送令牌，再吊销服务端会话
-    await PushService.instance.unregister();
-    await CloudApi.instance.signOut();
+
+    await PushService.instance.unregister(accessToken: captured.accessToken);
+    await CloudApi.instance.revokeRemoteSession(
+      refreshToken: captured.refreshToken,
+    );
   }
 
   /// 家长端一键预览孩子看到的样子：直接把当前选中的孩子设为已登录。
@@ -544,6 +617,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (c == null) return;
     _loggedChildId = c.id;
     _isParentPreview = true;
+    await _repo.writeMeta('parent_preview', '1');
     await _repo.writeMeta('logged_child', c.id);
     role = Role.child;
     await _repo.writeMeta('role', Role.child.name);
@@ -577,18 +651,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         name: (auth.family['name'] ?? '') as String,
         createdAt: (auth.family['created_at'] as num?)?.toInt() ?? 0,
       );
+      if (family != null && family!.id != f.id) {
+        await _repo.clearAllLocalData();
+      }
       await _repo.saveFamily(f);
       family = f;
       await SyncService.instance.pullChildren(f.id);
-      children = await _repo.children();
-      _activeChildId ??= children.isEmpty ? null : children.first.id;
+      children = await _repo.children(familyId: f.id);
+      _activeChildId = children.isEmpty ? null : children.first.id;
       if (_activeChildId != null) {
         await _repo.writeMeta('active_child', _activeChildId!);
       }
       await setRole(Role.parent);
       notifyListeners();
-      SyncService.instance.markFamilyDirty();
-      // 把这台设备上看不到的作业拉回来
+      // 刚从云端拉完孩子名单，无需标 familyDirty 重复写回；直接拉作业即可
       unawaited(syncNow());
       return null;
     } on CloudException catch (e) {
@@ -599,17 +675,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 打勾 / 取消打勾。先写本地立即生效，再后台把这两个字段回传云端。
+  /// 家长预览模式为只读体验，不改孩子真实完成状态。
   Future<void> setHomeworkDone(Homework hw, bool done) async {
+    if (_isParentPreview) return;
     await _repo.setDone(hw.id, done);
     syncStamp++;
     notifyListeners();
-    // 只回写 is_done / done_at，不拉全量。打勾是最频繁的操作，
-    // 每勾一次都顺手拉 500 条作业纯属浪费流量。
-    unawaited(SyncService.instance.syncAll(
-      isParent: false,
-      childId: hw.childId,
-      pull: false,
-    ).then((_) => notifyListeners()));
+    // 走 syncNow(pull: false) 以复用会话自愈与统一通知链路，同时只回写两列不拉全量
+    unawaited(syncNow(pull: false));
   }
 
   // ---------------- 会话自愈 ----------------
@@ -653,7 +726,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> _relogin(Family f) async {
     try {
-      if (role == Role.child) {
+      if (role == Role.child && !_isParentPreview) {
         // 孩子端只能签孩子 token，否则服务端会按家长权限建索引
         final c = loggedChild;
         if (c == null) return false;
@@ -667,7 +740,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
             colorIndex: (raw['color_index'] as num?)?.toInt() ?? 0,
             createdAt: (raw['created_at'] as num?)?.toInt() ?? 0,
           ));
-          children = await _repo.children();
+          children = await _repo.children(familyId: f.id);
         }
       } else {
         final auth = await CloudApi.instance.signInFamily(f.code);
@@ -720,14 +793,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// 家庭码在服务端已不存在，本地这份身份没法再用了。
   /// 保留本地作业记录（用户可能还要回看），只清身份相关的元数据。
   Future<void> _dropBrokenIdentity() async {
+    await StudyTimer.instance.stop();
     await _repo.deleteMeta('family');
     await _repo.deleteMeta('role');
     await _repo.deleteMeta('logged_child');
     await _repo.deleteMeta('parent_verified');
+    await _repo.deleteMeta('parent_preview');
     family = null;
     children = [];
     _activeChildId = null;
     _loggedChildId = null;
+    _isParentPreview = false;
     role = Role.none;
     notifyListeners();
   }
@@ -736,10 +812,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   ///
   /// [forceRelogin] 由用户点击「重新登录 / 重试」时置 true，
   /// 用于跳过静默续期的退避窗口。
-  Future<void> syncNow({bool forceRelogin = false}) async {
-    // 只有明确的孩子端才走「只回写打勾」。角色为 none 时（例如家长退出登录）
-    // 仍按家长处理，否则待上传的正文会被误当成完成状态推上去。
-    final isParent = role != Role.child;
+  /// [pull] 为 false 时仅上行待传数据（如孩子打勾、退出详情回传计时），不拉全量。
+  Future<void> syncNow({bool forceRelogin = false, bool pull = true}) async {
+    // 只有真实孩子端才走「只回写打勾」。家长预览和角色为 none 时按家长处理。
+    final isParent = role != Role.child || _isParentPreview;
     final childId = isParent ? activeChild?.id : loggedChild?.id;
     if (family == null && childId == null) {
       // 还没建家庭，没有可同步的东西
@@ -751,15 +827,31 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (family != null) {
       await ensureCloudSession(force: forceRelogin);
     }
+    // 家长端全量拉取时顺手同步一次孩子名单，保证多台家长手机增删改孩子能及时看到
+    if (isParent && pull && family != null) {
+      try {
+        await SyncService.instance.pullChildren(family!.id);
+        children = await _repo.children(familyId: family!.id);
+        if (_activeChildId != null &&
+            !children.any((c) => c.id == _activeChildId)) {
+          _activeChildId = children.isEmpty ? null : children.first.id;
+        }
+      } catch (_) {
+        // 拉名单失败不阻塞作业同步
+      }
+    }
     await SyncService.instance.syncAll(
       isParent: isParent,
       childId: childId,
       family: family,
       children: children,
+      pull: pull,
     );
     // 家长在另一台设备上把这个孩子删了：本机登录态必须立刻作废，
     // 否则孩子这边还能继续看到旧作业。
-    if (role == Role.child && SyncService.instance.childRevoked) {
+    if (role == Role.child &&
+        !_isParentPreview &&
+        SyncService.instance.childRevoked) {
       SyncService.instance.childRevoked = false;
       await logoutChild();
       syncStamp++;
@@ -769,16 +861,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     syncStamp++;
     notifyListeners();
     // 若启动时离线导致 FCM 令牌尚未登记，趁网络恢复后的第一次同步顺手补登
-    if (role == Role.child && SyncService.instance.phase == SyncPhase.done) {
+    if (role == Role.child &&
+        !_isParentPreview &&
+        SyncService.instance.phase == SyncPhase.done) {
       unawaited(_syncPushRegistration());
     }
   }
 
   Future<void> resetAll() async {
-    await _repo.deleteMeta('family');
-    await _repo.deleteMeta('role');
-    await _repo.deleteMeta('active_child');
-    await _repo.deleteMeta('logged_child');
+    await StudyTimer.instance.stop();
+    final captured = await CloudApi.instance.captureAndClearSession();
+    await _repo.clearAllLocalData();
     family = null;
     children = [];
     _activeChildId = null;
@@ -787,8 +880,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     role = Role.none;
     notifyListeners();
     // 本机清空的同时解绑推送并吊销服务端会话，否则那台设备上的 refresh token 还活着
-    await PushService.instance.unregister();
-    await CloudApi.instance.signOut();
+    await PushService.instance.unregister(accessToken: captured.accessToken);
+    await CloudApi.instance.revokeRemoteSession(
+      refreshToken: captured.refreshToken,
+    );
   }
 }
 

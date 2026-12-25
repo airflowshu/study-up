@@ -138,7 +138,7 @@ class ClipboardPaste {
   Future<String> signatureOf(String path) async {
     try {
       final f = File(path);
-      if (!f.existsSync()) return '';
+      if (!await f.exists()) return '';
       final len = await f.length();
       final raf = await f.open();
       try {

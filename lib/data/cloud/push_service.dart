@@ -70,6 +70,8 @@ class PushService {
   String? _registeredToken;
   String? _registeredChildId;
   Future<void>? _registerInFlight;
+  int _generation = 0;
+  ({String childId, String? knownToken, bool requestPermission})? _pendingReq;
 
   StreamSubscription<RemoteMessage>? _openedSub;
   StreamSubscription<RemoteMessage>? _foregroundSub;
@@ -143,7 +145,8 @@ class PushService {
   }
 
   /// 为当前已登录的孩子登记设备 FCM 令牌。
-  /// 令牌和孩子 ID 都未变化时直接跳过，避免每次切前台重复打服务端。
+  /// 令牌和孩子 ID 都未变化时直接跳过，避免每次切前台重复打服务端；
+  /// 在途期间若切了孩子或令牌轮换，会排队在完成后补登最新目标。
   Future<void> ensureRegisteredForChild({
     required String childId,
     String? knownToken,
@@ -151,18 +154,39 @@ class PushService {
   }) {
     if (!_available || childId.isEmpty) return Future<void>.value();
     final existing = _registerInFlight;
-    if (existing != null) return existing;
+    if (existing != null) {
+      _pendingReq = (
+        childId: childId,
+        knownToken: knownToken,
+        requestPermission: requestPermission,
+      );
+      return existing;
+    }
 
+    final gen = ++_generation;
     final fut = _doRegister(
+      gen: gen,
       childId: childId,
       knownToken: knownToken,
       requestPermission: requestPermission,
-    ).whenComplete(() => _registerInFlight = null);
+    ).whenComplete(() {
+      _registerInFlight = null;
+      final next = _pendingReq;
+      _pendingReq = null;
+      if (next != null && gen == _generation) {
+        unawaited(ensureRegisteredForChild(
+          childId: next.childId,
+          knownToken: next.knownToken,
+          requestPermission: next.requestPermission,
+        ));
+      }
+    });
     _registerInFlight = fut;
     return fut;
   }
 
   Future<void> _doRegister({
+    required int gen,
     required String childId,
     String? knownToken,
     required bool requestPermission,
@@ -177,10 +201,12 @@ class PushService {
           sound: true,
         );
       }
+      if (gen != _generation) return;
 
       final token = (knownToken != null && knownToken.isNotEmpty)
           ? knownToken
           : await messaging.getToken();
+      if (gen != _generation) return;
       if (token == null || token.isEmpty) {
         debugPrint('[PUSH] 未获取到 FCM token（网络不可达或无 GMS）');
         return;
@@ -192,6 +218,7 @@ class PushService {
 
       final platform = Platform.isIOS ? 'ios' : 'android';
       await CloudApi.instance.registerPushToken(token, platform: platform);
+      if (gen != _generation) return;
       _registeredToken = token;
       _registeredChildId = childId;
       debugPrint('[PUSH] FCM 令牌已登记（child=$childId）');
@@ -202,14 +229,20 @@ class PushService {
   }
 
   /// 孩子退出登录时解绑当前设备的推送令牌。
-  Future<void> unregister() async {
+  Future<void> unregister({String? accessToken}) async {
+    // 递增代际，令在途登记自动失效，避免退出后又把令牌写回服务端
+    _generation++;
+    _pendingReq = null;
     final token = _registeredToken;
     _registeredToken = null;
     _registeredChildId = null;
     if (!_available) return;
     try {
       final current = token ?? await FirebaseMessaging.instance.getToken();
-      await CloudApi.instance.unregisterPushToken(token: current);
+      await CloudApi.instance.unregisterPushToken(
+        token: current,
+        accessToken: accessToken,
+      );
     } catch (_) {
       // 退出不因网络失败受阻
     }

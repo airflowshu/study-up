@@ -184,6 +184,18 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const fam = famRes.rows[0]
     if (!fam) throw unauthorized('登录已失效，请重新登录')
 
+    if (session.role === 'child' && session.child_id) {
+      const childRes = await pool.query<{ is_deleted: boolean }>(
+        'SELECT is_deleted FROM children WHERE id = $1 AND family_id = $2 LIMIT 1',
+        [session.child_id, fam.id],
+      )
+      const childRow = childRes.rows[0]
+      if (!childRow || childRow.is_deleted) {
+        await revokeSession(session.id)
+        throw unauthorized('登录已失效，请重新登录')
+      }
+    }
+
     // 不轮换 refresh：多标签页各自刷新时不会互相踢掉。
     // 代价是 refresh 一旦泄漏就长期有效，靠"可吊销"和 12 小时的 access 兜底。
     const access = issueToken(fam.id, session.role, session.child_id)

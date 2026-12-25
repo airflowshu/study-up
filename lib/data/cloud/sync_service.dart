@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 
 import '../../models/models.dart';
 import '../../state/study_timer.dart';
@@ -45,14 +46,22 @@ class SyncService extends ChangeNotifier {
   /// 点多少次都消不掉的红条——这正是家长端那个 bug 的表象。
   bool lastFailureWasAuthMissing = false;
 
-  /// 本轮同步里是否撞到过「会话缺失」。
+  static const _uuid = Uuid();
+
+  /// 本轮同步里是否撞到过「会话缺失」/「网络离线」/「局部推送失败」。
   ///
   /// 单条推送的异常在内部被吞掉（一条传不上去不能拖累其它条），
-  /// 所以不能只看 [phase]，要在这里记一笔。
+  /// 所以不能只看 [phase]，要在这里准确记账，避免把失败误报成「已同步」。
   bool _sawAuthMissing = false;
+  bool _sawOffline = false;
+  bool _sawPushError = false;
 
-  void _noteAuthError(CloudException e) {
-    if (e.authMissing) _sawAuthMissing = true;
+  void _noteError(Object e) {
+    _sawPushError = true;
+    if (e is CloudException) {
+      if (e.authMissing) _sawAuthMissing = true;
+      if (e.isNetworkError) _sawOffline = true;
+    }
   }
 
   // 串行队列：同步不能并发跑，但也不能像早前那样「正在同步就直接返回」——
@@ -73,8 +82,14 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> refreshPending() async {
-    pendingCount = await _repo.pendingSyncCount();
+  Future<void> refreshPending({
+    String? childId,
+    bool includeChildDeletions = true,
+  }) async {
+    pendingCount = await _repo.pendingSyncCount(
+      childId: childId,
+      includeChildDeletions: includeChildDeletions,
+    );
     notifyListeners();
   }
 
@@ -96,7 +111,6 @@ class SyncService extends ChangeNotifier {
     if (!_familyDirty) return;
     try {
       for (final c in children) {
-        final rows = await _api.select('children', query: {'id': 'eq.${c.id}'});
         final payload = {
           'family_id': c.familyId,
           'name': c.name,
@@ -104,12 +118,11 @@ class SyncService extends ChangeNotifier {
           'created_at': c.createdAt,
           'updated_at': DateTime.now().millisecondsSinceEpoch,
         };
-        if (rows.isEmpty) {
+        // 直接 PATCH（不带 is_deleted，免复活别台设备删掉的孩子）；空结果说明尚未创建再 INSERT，
+        // 省掉老逻辑里每个孩子多发的一趟 SELECT。
+        final patched = await _api.patch('children', c.id, payload);
+        if (patched.isEmpty) {
           await _api.insert('children', {'id': c.id, ...payload, 'is_deleted': false});
-        } else {
-          // 刻意**不带** is_deleted：云端可能是另一台家长设备删掉后留的墓碑，
-          // 这里硬写 false 会把已删的孩子复活。新建才写 false。
-          await _api.patch('children', c.id, payload);
         }
       }
       // 全部成功才清标记，中途失败下轮还要补
@@ -117,6 +130,7 @@ class SyncService extends ChangeNotifier {
     } catch (e) {
       // 家庭档案推送失败不阻塞作业同步，下次再试
       _familyDirty = true;
+      _noteError(e);
       debugPrint('pushFamilyAndChildren failed: $e');
     }
   }
@@ -143,7 +157,7 @@ class SyncService extends ChangeNotifier {
         await _repo.clearChildDeletion(t.id);
       } on CloudException catch (e) {
         // 留在墓碑里，下次同步再试
-        _noteAuthError(e);
+        _noteError(e);
         debugPrint('delete child ${t.id} failed: ${e.message}');
       }
     }
@@ -173,8 +187,12 @@ class SyncService extends ChangeNotifier {
   }
 
   /// 家长端：把本地待上传的作业推上去（含图片）。
-  Future<void> _pushHomework({required bool uploadContent}) async {
-    final pending = await _repo.pendingHomework();
+  /// 孩子端仅推送指定 [childId] 自己的打勾状态，防止共享平板切换账号后跨号写入。
+  Future<void> _pushHomework({
+    required bool uploadContent,
+    String? childId,
+  }) async {
+    final pending = await _repo.pendingHomework(childId: childId);
     for (final hw in pending) {
       try {
         if (uploadContent) {
@@ -211,7 +229,12 @@ class SyncService extends ChangeNotifier {
               'done_at': hw.doneAt,
             });
           }
-          await _repo.markSynced(hw.id, imageKeys: keys, attachments: atts);
+          await _repo.markSynced(
+            hw.id,
+            imageKeys: keys,
+            attachments: atts,
+            expectedUpdatedAt: hw.updatedAt,
+          );
         } else {
           // 孩子端只有完成状态可写，且只写这两个字段
           final ok = await _api.patch('homework', hw.id, {
@@ -219,12 +242,16 @@ class SyncService extends ChangeNotifier {
             'done_at': hw.doneAt,
           });
           if (ok.isNotEmpty) {
-            await _repo.markSynced(hw.id);
+            await _repo.markSynced(
+              hw.id,
+              expectedIsDone: hw.isDone,
+              expectedDoneAt: hw.doneAt,
+            );
           }
         }
       } on CloudException catch (e) {
         // 单条失败不影响其它条，留待下次
-        _noteAuthError(e);
+        _noteError(e);
         debugPrint('push ${hw.id} failed: ${e.message}');
       }
     }
@@ -236,10 +263,9 @@ class SyncService extends ChangeNotifier {
   /// 3 路并发：家长一次粘 5~10 张图时，串行上传要等好几轮往返，
   /// 并发能把「点发布 → 孩子端看到图」的等待明显压短。
   ///
-  /// 槽位口径：images[i] 是本地路径（云端图是空串），imageKeys[i] 是云 key，
-  /// 两列按下标一一对应。第 i 格已有 key 就沿用，只有「既没 key 又没本地文件」
-  /// 的槽位才需要传。**绝不能因为 images 是空的就返回空列表**——
-  /// 那会把「本机没原图、图在云端」的作业的云端图片清空。
+  /// **每张图使用独立随机 key（不按列表下标 `$i`）**：
+  /// 家长删掉中间某张图再追加新图时，新图不会覆盖其它仍被引用的对象，
+  /// 也不会撞上 COS / CloudImageCache 的长期不可变缓存。
   Future<List<String>?> _uploadImages(Homework hw) async {
     final n =
         hw.images.length > hw.imageKeys.length ? hw.images.length : hw.imageKeys.length;
@@ -255,7 +281,7 @@ class SyncService extends ChangeNotifier {
       if (i >= hw.images.length) continue;
       final local = hw.images[i];
       if (local.isEmpty) continue;
-      if (!File(local).existsSync()) continue;
+      if (!await File(local).exists()) continue;
       pending.add(i);
     }
     if (pending.isEmpty) return keys;
@@ -266,14 +292,17 @@ class SyncService extends ChangeNotifier {
       final batch = pending.skip(start).take(parallel).toList();
       await Future.wait(batch.map((i) async {
         final ext = p.extension(hw.images[i]);
+        final tag = _uuid.v4().replaceAll('-', '').substring(0, 12);
         // 路径带上家庭 id：服务端据此校验归属，别人的 token 写不进这个前缀
-        final key = 'f/${hw.familyId}/homework/${hw.id}/$i${ext.isEmpty ? '.jpg' : ext}';
+        final key =
+            'f/${hw.familyId}/homework/${hw.id}/img-$tag${ext.isEmpty ? '.jpg' : ext}';
         try {
           final bytes = await File(hw.images[i]).readAsBytes();
           await _api.uploadImage(key, bytes, _mimeOf(key));
           keys[i] = key;
         } catch (e) {
           // 任何一张失败都整条延后，绝不把半截 images 数组写进云端
+          _noteError(e);
           debugPrint('upload ${hw.images[i]} failed: $e');
           failed = true;
         }
@@ -310,7 +339,7 @@ class SyncService extends ChangeNotifier {
         continue;
       }
       final file = File(a.localPath);
-      if (!file.existsSync()) {
+      if (!await file.exists()) {
         // 原文件被系统清了：保留卡片（云端如果已有 key 还能打开），
         // 不让它拖住整条作业
         debugPrint('attachment file gone: ${a.localPath}');
@@ -325,6 +354,7 @@ class SyncService extends ChangeNotifier {
         await _api.uploadFile(key, file, _mimeOfAttachment(a));
         out.add(a.copyWith(key: key));
       } catch (e) {
+        _noteError(e);
         debugPrint('upload attachment ${a.name} failed: $e');
         return null;
       }
@@ -363,11 +393,11 @@ class SyncService extends ChangeNotifier {
   /// 一段计时中途暂停过一次就落一次库，同一个 id 覆盖写，所以这里
   /// patch 到就完事，patch 不到（云端还没有这条）才 insert。
   /// 单段失败不影响别的段，留待下次同步。
-  Future<void> _pushSessions() async {
+  Future<void> _pushSessions({String? childId}) async {
     // 推送前先等计时器把队列里的段写完。否则「退出详情页立刻同步」
     // 会在段还没落库时就把待上传列表读空了，这一段永远传不上去。
     await StudyTimer.instance.idle;
-    final pending = await _repo.pendingSessions();
+    final pending = await _repo.pendingSessions(childId: childId);
     for (final s in pending) {
       try {
         final fields = {
@@ -390,9 +420,9 @@ class SyncService extends ChangeNotifier {
             'created_at': s.createdAt,
           });
         }
-        await _repo.markSessionSynced(s.id);
+        await _repo.markSessionSynced(s.id, expectedUpdatedAt: s.updatedAt);
       } on CloudException catch (e) {
-        _noteAuthError(e);
+        _noteError(e);
         debugPrint('push session ${s.id} failed: ${e.message}');
       }
     }
@@ -416,9 +446,10 @@ class SyncService extends ChangeNotifier {
       'start_at,end_at,seconds,created_at,updated_at,is_deleted',
       limit: 3000,
     );
+    final sessions = <HomeworkSession>[];
     for (final r in rows) {
       if ((r['is_deleted'] ?? false) == true) continue;
-      await _repo.mergeSessionFromCloud(HomeworkSession(
+      sessions.add(HomeworkSession(
         id: r['id'] as String,
         childId: r['child_id'] as String,
         homeworkId: (r['homework_id'] ?? '') as String,
@@ -432,23 +463,93 @@ class SyncService extends ChangeNotifier {
         pendingSync: false,
       ));
     }
+    await _repo.mergeSessionBatch(sessions);
     debugPrint('pull sessions ${rows.length} rows ($from ~ $to)');
     return rows.length;
   }
 
-  /// 孩子端：拉某个孩子名下全部作业，合并进本地。
-  Future<int> pullHomework(String childId) async {
-    final rows = await _api.select(
-      'homework',
-      query: {'child_id': 'eq.$childId', 'select': '*'},
-      limit: 500,
-    );
-    var n = 0;
-    for (final r in rows) {
-      await _repo.mergeFromCloud(_fromCloud(r));
-      n++;
+  /// 拉某个孩子名下的作业并单事务批量合并进本地。
+  ///
+  /// 排序 + 分页 + 增量三层兜底：
+  /// 1. 首页始终按 `created_at.desc` 取最新 500 条，新作业绝不会被超过 500 条的历史截断，
+  ///    且兼容未升级旧服务端的孩子打勾回流；
+  /// 2. 首次超过 500 条时自动按 `created_at.lt` 向前翻页补全全部历史；
+  /// 3. 已补全后若存在早于前 500 条的历史作业被修改，额外用 `updated_at.gt` 增量捞回。
+  Future<int> pullHomework(String childId, {bool isParent = true}) async {
+    const pageSize = 500;
+    const maxPages = 20;
+    final byId = <String, Homework>{};
+    var maxUpdatedAt = 0;
+
+    void collect(List<Map<String, dynamic>> rows) {
+      for (final r in rows) {
+        final hw = _fromCloud(r);
+        byId[hw.id] = hw;
+        if (hw.updatedAt > maxUpdatedAt) maxUpdatedAt = hw.updatedAt;
+      }
     }
-    return n;
+
+    final firstPage = await _api.select(
+      'homework',
+      query: {
+        'child_id': 'eq.$childId',
+        'select': '*',
+        'order': 'created_at.desc',
+      },
+      limit: pageSize,
+    );
+    collect(firstPage);
+
+    final backfillKey = 'hw_backfilled_$childId';
+    final cursorKey = 'hw_sync_cursor_$childId';
+    final backfilled = (await _repo.readMeta(backfillKey)) == '1';
+    final savedCursor = int.tryParse((await _repo.readMeta(cursorKey)) ?? '') ?? 0;
+
+    if (firstPage.length == pageSize && !backfilled) {
+      var oldestCreated = (firstPage.last['created_at'] as num?)?.toInt() ?? 0;
+      for (var page = 1; page < maxPages && oldestCreated > 0; page++) {
+        final more = await _api.select(
+          'homework',
+          query: {
+            'child_id': 'eq.$childId',
+            'select': '*',
+            'created_at': 'lt.$oldestCreated',
+            'order': 'created_at.desc',
+          },
+          limit: pageSize,
+        );
+        if (more.isEmpty) break;
+        collect(more);
+        final nextOldest = (more.last['created_at'] as num?)?.toInt() ?? 0;
+        if (more.length < pageSize || nextOldest >= oldestCreated) break;
+        oldestCreated = nextOldest;
+      }
+      await _repo.writeMeta(backfillKey, '1');
+    } else if (firstPage.length < pageSize && !backfilled) {
+      await _repo.writeMeta(backfillKey, '1');
+    } else if (backfilled && savedCursor > 0) {
+      // 兜底捞出 500 条之外被编辑过的旧作业
+      final delta = await _api.select(
+        'homework',
+        query: {
+          'child_id': 'eq.$childId',
+          'select': '*',
+          'updated_at': 'gt.$savedCursor',
+          'order': 'updated_at.asc',
+        },
+        limit: pageSize,
+      );
+      collect(delta);
+    }
+
+    final mergedList = byId.values.toList(growable: false);
+    await _repo.mergeHomeworkBatch(mergedList, isParent: isParent);
+
+    final nextCursor = maxUpdatedAt > savedCursor ? maxUpdatedAt : savedCursor;
+    if (nextCursor > 0) {
+      await _repo.writeMeta(cursorKey, '$nextCursor');
+    }
+    return mergedList.length;
   }
 
   Homework _fromCloud(Map<String, dynamic> r) {
@@ -554,6 +655,8 @@ class SyncService extends ChangeNotifier {
   }) async {
     final sw = Stopwatch()..start();
     _sawAuthMissing = false;
+    _sawOffline = false;
+    _sawPushError = false;
     _set(SyncPhase.syncing, '同步中…');
     try {
       if (isParent) {
@@ -570,53 +673,75 @@ class SyncService extends ChangeNotifier {
         // 这台设备如果当过孩子端，本地可能攒了几段没传的计时
         await _pushSessions();
         _t(sw, 'pushSessions');
-        if (pull && childId != null) await pullHomework(childId);
+        if (pull && childId != null) {
+          await pullHomework(childId, isParent: true);
+        }
         _t(sw, 'pullHomework');
       } else {
-        // 孩子端先确认自己没被家长删掉：删了就别再拉数据了，
-        // 由 AppState 在同步结束后清掉登录态。
-        if (childId != null) await _checkRevoked(childId);
-        _t(sw, 'checkRevoked');
-        await _pushHomework(uploadContent: false);
+        // 孩子端仅在 pull 时确认自己是否已被家长删除，避免每次打勾多付一趟串行 RTT；
+        // 一旦确认被删立刻短路，不再继续推拉数据。
+        if (pull && childId != null) {
+          await _checkRevoked(childId);
+          _t(sw, 'checkRevoked');
+          if (childRevoked) {
+            _set(SyncPhase.done, '已同步');
+            return;
+          }
+        }
+        await _pushHomework(uploadContent: false, childId: childId);
         _t(sw, 'pushHomework');
         // 孩子端把刚计的段回传，家长端才看得到耗时
-        await _pushSessions();
+        await _pushSessions(childId: childId);
         _t(sw, 'pushSessions');
-        if (pull && childId != null) await pullHomework(childId);
+        if (pull && childId != null) {
+          await pullHomework(childId, isParent: false);
+        }
         _t(sw, 'pullHomework');
       }
-      lastSuccess = DateTime.now();
-      lastFailureWasOffline = false;
-      lastFailureWasAuthMissing = false;
-      await refreshPending();
+
+      await refreshPending(
+        childId: isParent ? null : childId,
+        includeChildDeletions: isParent,
+      );
       _t(sw, 'refreshPending');
-      // 单条失败不会抛异常（一条传不上去不能拖累其它条），所以这里要看残留数：
-      // 还有没传上去的就别报「已同步」——否则自动重试永远不会被触发，
-      // 那几条会一直挂到用户下一次进来才知道。
-      if (pendingCount > 0) {
-        // 会话缺失时不能再报「稍后自动重试」：重试一千次也是同样结果，
-        // 得让用户看到「要重新登录」这个动作。
-        _set(
-          SyncPhase.failed,
-          _sawAuthMissing
-              ? '登录已失效，$pendingCount 条没传上去'
-              : '$pendingCount 条没传上去，稍后自动重试',
-        );
-      } else if (_sawAuthMissing) {
-        // 没有待传数据但拉取阶段撞到 401：同样要暴露出来
-        _set(SyncPhase.failed, '登录已失效，请重新登录');
+
+      // 只有本轮零推送失败、零待传残留、零会话缺失，才算真正同步成功
+      if (pendingCount > 0 || _sawAuthMissing || _sawPushError) {
+        lastFailureWasOffline = _sawOffline;
+        lastFailureWasAuthMissing = _sawAuthMissing;
+        if (_sawAuthMissing) {
+          _set(
+            SyncPhase.failed,
+            pendingCount > 0
+                ? '登录已失效，$pendingCount 条没传上去'
+                : '登录已失效，请重新登录',
+          );
+        } else if (pendingCount > 0) {
+          _set(SyncPhase.failed, '$pendingCount 条没传上去，稍后自动重试');
+        } else {
+          _set(SyncPhase.failed, '同步未完全成功，稍后自动重试');
+        }
       } else {
+        lastSuccess = DateTime.now();
+        lastFailureWasOffline = false;
+        lastFailureWasAuthMissing = false;
         _set(SyncPhase.done, '已同步');
       }
     } on CloudException catch (e) {
-      lastFailureWasOffline = _api.lastErrorWasNetwork;
-      lastFailureWasAuthMissing = e.authMissing;
-      await refreshPending();
+      lastFailureWasOffline = e.isNetworkError || _sawOffline;
+      lastFailureWasAuthMissing = e.authMissing || _sawAuthMissing;
+      await refreshPending(
+        childId: isParent ? null : childId,
+        includeChildDeletions: isParent,
+      );
       _set(SyncPhase.failed, e.message);
     } catch (e) {
-      lastFailureWasOffline = false;
-      lastFailureWasAuthMissing = false;
-      await refreshPending();
+      lastFailureWasOffline = _sawOffline;
+      lastFailureWasAuthMissing = _sawAuthMissing;
+      await refreshPending(
+        childId: isParent ? null : childId,
+        includeChildDeletions: isParent,
+      );
       _set(SyncPhase.failed, '同步失败：$e');
     }
   }

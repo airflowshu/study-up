@@ -252,6 +252,17 @@ export function buildUpdate(
     )
   }
 
+  // 孩子端仅写 is_done / done_at 时顺手推进 updated_at，保证家长端按 updated_at 增量拉取能拿到最新完成态。
+  if (
+    table.name === 'homework' &&
+    Object.prototype.hasOwnProperty.call(patch, 'is_done') &&
+    !Object.prototype.hasOwnProperty.call(patch, 'updated_at')
+  ) {
+    sets.push(
+      `${q('updated_at')} = GREATEST(COALESCE(${q('updated_at')}, 0), ${p.add(Date.now())}::bigint)`,
+    )
+  }
+
   // family_id 一律强制回 token 的值，防止把行"搬"到别的家庭
   if (table.scope === 'family' && !sets.some((s) => s.startsWith('"family_id"'))) {
     sets.push(`${q('family_id')} = ${p.add(auth.familyId)}`)

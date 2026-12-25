@@ -21,6 +21,15 @@ class Repository {
     return rows.first['value'] as String;
   }
 
+  /// 一次把全部元数据读出来，避免冷启动时串行跑 6 趟单键 SELECT。
+  Future<Map<String, String>> readAllMeta() async {
+    final db = await LocalDb.instance.db;
+    final rows = await db.query('meta');
+    return {
+      for (final r in rows) r['key'] as String: r['value'] as String,
+    };
+  }
+
   Future<void> writeMeta(String key, String value) async {
     final db = await LocalDb.instance.db;
     await db.insert(
@@ -35,6 +44,22 @@ class Repository {
     await db.delete('meta', where: 'key = ?', whereArgs: [key]);
   }
 
+  /// 清空本机全部业务数据与身份信息（保留 schema_epoch 和外观偏好）。
+  /// 用于「清空本机数据」以及切换到另一个家庭时杜绝跨家庭数据残留。
+  Future<void> clearAllLocalData() async {
+    final db = await LocalDb.instance.db;
+    await db.transaction((txn) async {
+      await txn.delete('homework');
+      await txn.delete('children');
+      await txn.delete('homework_sessions');
+      await txn.delete('deleted_children');
+      await txn.delete(
+        'meta',
+        where: "key NOT IN ('schema_epoch', 'theme_mode')",
+      );
+    });
+  }
+
   Future<Family?> loadFamily() async {
     final raw = await readMeta('family');
     if (raw == null) return null;
@@ -47,9 +72,14 @@ class Repository {
 
   // ---------------- 孩子 ----------------
 
-  Future<List<Child>> children() async {
+  Future<List<Child>> children({String? familyId}) async {
     final db = await LocalDb.instance.db;
-    final rows = await db.query('children', orderBy: 'created_at ASC');
+    final rows = await db.query(
+      'children',
+      where: familyId == null ? null : 'family_id = ?',
+      whereArgs: familyId == null ? null : [familyId],
+      orderBy: 'created_at ASC',
+    );
     return rows.map(Child.fromMap).toList();
   }
 
@@ -72,29 +102,35 @@ class Repository {
   /// 云端那两份交给墓碑同步时级联软删。
   Future<void> deleteChild(String id) async {
     final db = await LocalDb.instance.db;
-    // 先取 family_id：删完 children 行就查不到了
-    final rows = await db.query(
-      'children',
-      columns: ['family_id'],
-      where: 'id = ?',
-      whereArgs: [id],
-      limit: 1,
-    );
-    final familyId =
-        rows.isEmpty ? '' : ((rows.first['family_id'] as String?) ?? '');
+    await db.transaction((txn) async {
+      // 先取 family_id：删完 children 行就查不到了
+      final rows = await txn.query(
+        'children',
+        columns: ['family_id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      final familyId =
+          rows.isEmpty ? '' : ((rows.first['family_id'] as String?) ?? '');
 
-    await db.insert(
-      'deleted_children',
-      {
-        'id': id,
-        'family_id': familyId,
-        'created_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    await db.delete('children', where: 'id = ?', whereArgs: [id]);
-    await db.delete('homework', where: 'child_id = ?', whereArgs: [id]);
-    await db.delete('homework_sessions', where: 'child_id = ?', whereArgs: [id]);
+      await txn.insert(
+        'deleted_children',
+        {
+          'id': id,
+          'family_id': familyId,
+          'created_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await txn.delete('children', where: 'id = ?', whereArgs: [id]);
+      await txn.delete('homework', where: 'child_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'homework_sessions',
+        where: 'child_id = ?',
+        whereArgs: [id],
+      );
+    });
   }
 
   /// 只清本机缓存，**不写墓碑**。
@@ -103,9 +139,15 @@ class Repository {
   /// 写墓碑反而会在同步时重复一次无意义的 UPDATE。
   Future<void> removeLocalChild(String id) async {
     final db = await LocalDb.instance.db;
-    await db.delete('children', where: 'id = ?', whereArgs: [id]);
-    await db.delete('homework', where: 'child_id = ?', whereArgs: [id]);
-    await db.delete('homework_sessions', where: 'child_id = ?', whereArgs: [id]);
+    await db.transaction((txn) async {
+      await txn.delete('children', where: 'id = ?', whereArgs: [id]);
+      await txn.delete('homework', where: 'child_id = ?', whereArgs: [id]);
+      await txn.delete(
+        'homework_sessions',
+        where: 'child_id = ?',
+        whereArgs: [id],
+      );
+    });
   }
 
   /// 还没通知云端的删除。同步成功后由 [clearChildDeletion] 清掉。
@@ -137,12 +179,27 @@ class Repository {
     return rows.map(Child.fromMap).toList();
   }
 
-  Future<bool> childNameExists(String name, {String? exceptId}) async {
+  Future<bool> childNameExists(
+    String name, {
+    String? exceptId,
+    String? familyId,
+  }) async {
     final db = await LocalDb.instance.db;
+    final clauses = <String>['name = ?'];
+    final args = <Object?>[name.trim()];
+    if (exceptId != null) {
+      clauses.add('id != ?');
+      args.add(exceptId);
+    }
+    if (familyId != null) {
+      clauses.add('family_id = ?');
+      args.add(familyId);
+    }
     final rows = await db.query(
       'children',
-      where: exceptId == null ? 'name = ?' : 'name = ? AND id != ?',
-      whereArgs: exceptId == null ? [name.trim()] : [name.trim(), exceptId],
+      where: clauses.join(' AND '),
+      whereArgs: args,
+      limit: 1,
     );
     return rows.isNotEmpty;
   }
@@ -247,12 +304,32 @@ class Repository {
     return rows.map((e) => e['date'] as String).toSet();
   }
 
-  Future<int> pendingSyncCount() async {
+  Future<int> pendingSyncCount({
+    String? childId,
+    bool includeChildDeletions = true,
+  }) async {
     final db = await LocalDb.instance.db;
-    final rows = await db.rawQuery(
-      'SELECT COUNT(*) AS c FROM homework WHERE pending_sync = 1',
+    final hwRows = await db.rawQuery(
+      childId == null
+          ? 'SELECT COUNT(*) AS c FROM homework WHERE pending_sync = 1'
+          : 'SELECT COUNT(*) AS c FROM homework WHERE pending_sync = 1 AND child_id = ?',
+      childId == null ? null : [childId],
     );
-    return (rows.first['c'] as int?) ?? 0;
+    final sesRows = await db.rawQuery(
+      childId == null
+          ? 'SELECT COUNT(*) AS c FROM homework_sessions WHERE pending_sync = 1'
+          : 'SELECT COUNT(*) AS c FROM homework_sessions WHERE pending_sync = 1 AND child_id = ?',
+      childId == null ? null : [childId],
+    );
+    var total = ((hwRows.first['c'] as num?)?.toInt() ?? 0) +
+        ((sesRows.first['c'] as num?)?.toInt() ?? 0);
+    if (includeChildDeletions) {
+      final delRows = await db.rawQuery(
+        'SELECT COUNT(*) AS c FROM deleted_children',
+      );
+      total += (delRows.first['c'] as num?)?.toInt() ?? 0;
+    }
+    return total;
   }
 
   // ---------------- 云端同步支持 ----------------
@@ -265,20 +342,46 @@ class Repository {
     return Homework.fromMap(rows.first);
   }
 
-  /// 待上传的行。家长端上传正文，孩子端只上传完成状态。
-  Future<List<Homework>> pendingHomework() async {
+  /// 待上传的行。家长端上传正文，孩子端只上传完成状态（仅限当前孩子，防止共享平板跨号串数据）。
+  Future<List<Homework>> pendingHomework({String? childId}) async {
     final db = await LocalDb.instance.db;
-    final rows = await db.query('homework', where: 'pending_sync = 1');
+    final rows = await db.query(
+      'homework',
+      where: childId == null ? 'pending_sync = 1' : 'pending_sync = 1 AND child_id = ?',
+      whereArgs: childId == null ? null : [childId],
+    );
     return rows.map(Homework.fromMap).toList();
   }
 
-  /// 上传成功后清标记，同时把云端返回的图片 key 落库。
+  /// 上传成功后清标记，同时把云端返回的图片 key / 附件落库。
+  ///
+  /// 带乐观版本守卫：上传大图/视频耗时长，期间若本地又有新编辑或新打勾，
+  /// 条件不匹配就不清 `pending_sync`，避免吞掉较新的本地改动。
   Future<void> markSynced(
     String id, {
     List<String>? imageKeys,
     List<Attachment>? attachments,
+    int? expectedUpdatedAt,
+    bool? expectedIsDone,
+    int? expectedDoneAt,
   }) async {
     final db = await LocalDb.instance.db;
+    final clauses = <String>['id = ?'];
+    final args = <Object?>[id];
+    if (expectedUpdatedAt != null) {
+      clauses.add('updated_at = ?');
+      args.add(expectedUpdatedAt);
+    }
+    if (expectedIsDone != null) {
+      clauses.add('is_done = ?');
+      args.add(expectedIsDone ? 1 : 0);
+      if (expectedDoneAt == null) {
+        clauses.add('done_at IS NULL');
+      } else {
+        clauses.add('done_at = ?');
+        args.add(expectedDoneAt);
+      }
+    }
     await db.update(
       'homework',
       {
@@ -289,62 +392,130 @@ class Repository {
         if (attachments != null)
           'attachments': Attachment.encodeList(attachments),
       },
-      where: 'id = ?',
-      whereArgs: [id],
+      where: clauses.join(' AND '),
+      whereArgs: args,
     );
   }
 
   /// 把云端一条作业合并进本地。
   ///
-  /// 合并规则（V1 唯一要写对的地方）：
-  /// - 本地有未上传的改动 → 正文以本地为准，只吸收云端完成状态，绝不会被覆盖
-  /// - 本地没有待上传改动 → 云端为准，但**逐槽位**保留本机已有的图片文件，
-  ///   免得家长端把原图「弄丢」变成网络图（详见 [mergeCloudSlots]）
-  Future<void> mergeFromCloud(Homework cloud) async {
-    final local = await homeworkById(cloud.id);
+  /// 合并规则：
+  /// - 家长端本地有未上传改动 → 正文以本地为准，只吸收云端完成状态
+  /// - 孩子端本地有未上传改动 → 正文/图片/附件以云端为准，**保留本地打勾状态与 pending_sync = 1**
+  /// - 本地没有待上传改动 → 云端为准，逐槽位保留本机仍可读的图片原文件
+  Future<void> mergeFromCloud(Homework cloud, {bool isParent = true}) =>
+      mergeHomeworkBatch([cloud], isParent: isParent);
+
+  /// 批量合并云端作业：一次预读本地旧行 + 异步探测本地原图存在性 + 单事务落盘，
+  /// 避免 500 条作业逐条 auto-commit 造成主线程卡顿与磁盘放大。
+  Future<void> mergeHomeworkBatch(
+    List<Homework> list, {
+    required bool isParent,
+  }) async {
+    if (list.isEmpty) return;
     final db = await LocalDb.instance.db;
 
-    if (local == null) {
-      await upsertHomework(cloud);
-      return;
-    }
-
-    if (local.pendingSync) {
-      await db.update(
+    final localById = <String, Homework>{};
+    const chunkSize = 200;
+    for (var i = 0; i < list.length; i += chunkSize) {
+      final chunk = list.skip(i).take(chunkSize).toList();
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = await db.query(
         'homework',
-        {
-          'is_done': cloud.isDone ? 1 : 0,
-          'done_at': cloud.doneAt,
-        },
-        where: 'id = ?',
-        whereArgs: [cloud.id],
+        where: 'id IN ($placeholders)',
+        whereArgs: [for (final h in chunk) h.id],
       );
-      return;
+      for (final r in rows) {
+        final h = Homework.fromMap(r);
+        localById[h.id] = h;
+      }
     }
 
-    // 逐槽位合并：云端定槽位，本机第 i 格有原图就继续用本地路径。
-    // 只有本机读不到文件（文件被清理、路径失效）的格子才留空走云端图。
-    final merged = dropEmptyTailSlots(
-      mergeCloudSlots(local.images, cloud.imageKeys)
-          .map(
-            (s) => ImageSlot(_readableFile(s.local) ? s.local : '', s.key),
-          )
-          .toList(),
-    );
-    await upsertHomework(
-      cloud.copyWith(
-        images: [for (final s in merged) s.local],
-        imageKeys: [for (final s in merged) s.key],
-      ),
-    );
+    // 在事务外异步检查本地原图文件是否存在（只对有本地原图的行做），避免阻塞 UI 线程与锁事务
+    final resolvedImages = <String, List<ImageSlot>>{};
+    for (final cloud in list) {
+      final local = localById[cloud.id];
+      if (local == null) continue;
+      if (local.pendingSync && isParent) continue;
+      if (local.images.isEmpty) continue;
+      final slots = mergeCloudSlots(local.images, cloud.imageKeys);
+      final checked = <ImageSlot>[];
+      for (final s in slots) {
+        final keep = s.local.isNotEmpty && await _readableFile(s.local);
+        checked.add(ImageSlot(keep ? s.local : '', s.key));
+      }
+      resolvedImages[cloud.id] = dropEmptyTailSlots(checked);
+    }
+
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final cloud in list) {
+        final local = localById[cloud.id];
+        if (local == null) {
+          batch.insert(
+            'homework',
+            cloud.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          continue;
+        }
+        if (local.pendingSync) {
+          if (isParent) {
+            batch.update(
+              'homework',
+              {
+                'is_done': cloud.isDone ? 1 : 0,
+                'done_at': cloud.doneAt,
+              },
+              where: 'id = ?',
+              whereArgs: [cloud.id],
+            );
+          } else {
+            // 孩子端离线打勾未传上去：正文随云端更新，但保留孩子本地完成态与 pending_sync=1
+            final slots = resolvedImages[cloud.id];
+            final merged = cloud.copyWith(
+              images: slots == null
+                  ? const <String>[]
+                  : [for (final s in slots) s.local],
+              imageKeys: slots == null
+                  ? cloud.imageKeys
+                  : [for (final s in slots) s.key],
+              isDone: local.isDone,
+              doneAt: local.doneAt,
+              clearDoneAt: local.doneAt == null,
+              pendingSync: true,
+            );
+            batch.insert(
+              'homework',
+              merged.toMap(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+          continue;
+        }
+
+        final slots = resolvedImages[cloud.id];
+        final merged = slots == null
+            ? cloud
+            : cloud.copyWith(
+                images: [for (final s in slots) s.local],
+                imageKeys: [for (final s in slots) s.key],
+              );
+        batch.insert(
+          'homework',
+          merged.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
-  /// 本地路径现在还读得到吗。
-  /// 失效的路径不要硬填进 images——编辑页会按它去读文件，结果是一张破图。
-  bool _readableFile(String path) {
+  /// 本地路径现在还读得到吗（异步，避免同步 IO 阻塞 UI 帧）。
+  Future<bool> _readableFile(String path) async {
     if (path.isEmpty) return false;
     try {
-      return File(path).existsSync();
+      return await File(path).exists();
     } catch (_) {
       return false;
     }
@@ -367,42 +538,65 @@ class Repository {
     );
   }
 
-  Future<List<HomeworkSession>> pendingSessions() async {
+  Future<List<HomeworkSession>> pendingSessions({String? childId}) async {
     final db = await LocalDb.instance.db;
-    final rows =
-        await db.query('homework_sessions', where: 'pending_sync = 1');
+    final rows = await db.query(
+      'homework_sessions',
+      where: childId == null
+          ? 'pending_sync = 1'
+          : 'pending_sync = 1 AND child_id = ?',
+      whereArgs: childId == null ? null : [childId],
+    );
     return rows.map(HomeworkSession.fromMap).toList();
   }
 
-  Future<void> markSessionSynced(String id) async {
+  Future<void> markSessionSynced(String id, {int? expectedUpdatedAt}) async {
     final db = await LocalDb.instance.db;
     await db.update(
       'homework_sessions',
       {'pending_sync': 0},
-      where: 'id = ?',
-      whereArgs: [id],
+      where: expectedUpdatedAt == null ? 'id = ?' : 'id = ? AND updated_at = ?',
+      whereArgs: expectedUpdatedAt == null ? [id] : [id, expectedUpdatedAt],
     );
   }
 
   /// 云端拉下来的段落库。
   /// 本地还有没上传的改动时以本地为准——同一段计时本地才是最准的。
-  Future<void> mergeSessionFromCloud(HomeworkSession s) async {
+  Future<void> mergeSessionFromCloud(HomeworkSession s) =>
+      mergeSessionBatch([s]);
+
+  Future<void> mergeSessionBatch(List<HomeworkSession> list) async {
+    if (list.isEmpty) return;
     final db = await LocalDb.instance.db;
-    final rows = await db.query(
-      'homework_sessions',
-      where: 'id = ?',
-      whereArgs: [s.id],
-      limit: 1,
-    );
-    if (rows.isNotEmpty) {
-      final local = HomeworkSession.fromMap(rows.first);
-      if (local.pendingSync) return;
+
+    final pendingIds = <String>{};
+    const chunkSize = 200;
+    for (var i = 0; i < list.length; i += chunkSize) {
+      final chunk = list.skip(i).take(chunkSize).toList();
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = await db.query(
+        'homework_sessions',
+        columns: ['id'],
+        where: 'pending_sync = 1 AND id IN ($placeholders)',
+        whereArgs: [for (final s in chunk) s.id],
+      );
+      for (final r in rows) {
+        pendingIds.add(r['id'] as String);
+      }
     }
-    await db.insert(
-      'homework_sessions',
-      s.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final s in list) {
+        if (pendingIds.contains(s.id)) continue;
+        batch.insert(
+          'homework_sessions',
+          s.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
   /// 某天某一科的时长合计（秒）。键是学科名。

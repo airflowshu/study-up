@@ -72,6 +72,7 @@ class UpdateService extends ChangeNotifier {
   String _currentVersion = '';
   int _currentVersionCode = 0;
   bool _loaded = false;
+  Future<void>? _loadInFlight;
 
   /// 云端查到的新版本，null 表示没有可更新的版本。
   AppRelease? available;
@@ -90,8 +91,16 @@ class UpdateService extends ChangeNotifier {
   int get currentVersionCode => _currentVersionCode;
 
   /// 读取本机安装包信息。必须在检查之前调用一次。
-  Future<void> ensureLoaded() async {
-    if (_loaded) return;
+  Future<void> ensureLoaded() {
+    if (_loaded) return Future<void>.value();
+    final inFlight = _loadInFlight;
+    if (inFlight != null) return inFlight;
+    final fut = _loadInner().whenComplete(() => _loadInFlight = null);
+    _loadInFlight = fut;
+    return fut;
+  }
+
+  Future<void> _loadInner() async {
     try {
       final info = await PackageInfo.fromPlatform();
       _currentVersion = info.version;
@@ -103,7 +112,6 @@ class UpdateService extends ChangeNotifier {
       _currentVersionCode = 0;
     }
     _loaded = true;
-
     notifyListeners();
   }
 
@@ -114,6 +122,10 @@ class UpdateService extends ChangeNotifier {
   /// "1.10.0" 和 "1.9.0" 上判错。
   Future<UpdateCheckResult> check() async {
     await ensureLoaded();
+    if (_currentVersionCode <= 0) {
+      // 读不到本机版本号时不做盲目比对，避免把任何版本都误判成「有更新」反复弹窗
+      return UpdateCheckResult.failed;
+    }
     try {
       // 用匿名查询：版本检查发生在登录之前，用户还没进家庭也得能收到更新提示。
       final rows = await CloudApi.instance.selectPublic(
@@ -161,8 +173,8 @@ class UpdateService extends ChangeNotifier {
   }
 
   /// 打开下载地址。返回是否成功唤起。
-  Future<bool> openDownload() async {
-    final url = available?.downloadUrl;
+  Future<bool> openDownload([String? overrideUrl]) async {
+    final url = overrideUrl ?? available?.downloadUrl;
     if (url == null || url.isEmpty) return false;
     final uri = Uri.tryParse(url);
     if (uri == null) return false;

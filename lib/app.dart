@@ -16,13 +16,13 @@ class HomeworkApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 外层订阅一次：切换外观时 MaterialApp 必须整体重建，
-    // 才能把新的 theme / darkTheme 下发下去。
-    return AnimatedBuilder(
-      animation: state,
-      builder: (context, _) => AppStateScope(
-        state: state,
-        child: MaterialApp(
+    // MaterialApp 仅订阅 themeRevision，只在外观模式/系统明暗切换时才重建；
+    // 同步计数、网络状态等常规变动不再触发整棵 MaterialApp 重建。
+    return AppStateScope(
+      state: state,
+      child: ValueListenableBuilder<int>(
+        valueListenable: state.themeRevision,
+        builder: (context, _, __) => MaterialApp(
           title: '家庭作业',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.light(),
@@ -53,7 +53,8 @@ class HomeworkApp extends StatelessWidget {
 /// 全屏外壳：顶部全局同步提示条 + 下方路由内容。
 ///
 /// 提示条自己让出状态栏高度，所以下面要 removeTop，否则会多留一条白边。
-/// edge-to-edge 之后状态栏是透明的，外层这层底色就是状态栏看到的颜色。
+/// 当全屏看图 / 视频播放进入沉浸态时，保持外层结构稳定（避免卸载 Navigator），
+/// 将外层底色切为纯黑、收起提示条并归还顶部安全区，杜绝浅色模式下顶部露出白条。
 class _AppFrame extends StatelessWidget {
   const _AppFrame({required this.child});
 
@@ -61,20 +62,26 @@ class _AppFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: AppColors.pageBg,
-      child: Column(
-        children: [
-          const SyncNoticeBar(),
-          Expanded(
-            child: MediaQuery.removePadding(
-              context: context,
-              removeTop: true,
-              child: child,
-            ),
+    return ValueListenableBuilder<int>(
+      valueListenable: ImmersiveOverlay.count,
+      builder: (context, count, _) {
+        final immersive = count > 0;
+        return ColoredBox(
+          color: immersive ? Colors.black : AppColors.pageBg,
+          child: Column(
+            children: [
+              SyncNoticeBar(hidden: immersive),
+              Expanded(
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeTop: !immersive,
+                  child: child,
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

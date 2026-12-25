@@ -35,9 +35,11 @@ void main() {
       expect(cleared.remindSentAt, isNull);
 
       final rescheduled = roundTrip.copyWith(
+        date: '2026-12-07',
         remindAt: remindMs + 1800000,
         clearRemindSentAt: true,
       );
+      expect(rescheduled.date, '2026-12-07');
       expect(rescheduled.remindAt, remindMs + 1800000);
       expect(rescheduled.remindSentAt, isNull);
     });

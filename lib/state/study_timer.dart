@@ -162,7 +162,9 @@ class StudyTimer with WidgetsBindingObserver {
 
   void _pause() {
     if (_resumedAt == null) return;
-    _accumMs += _nowMs() - _resumedAt!;
+    final delta = _nowMs() - _resumedAt!;
+    // 系统自动校时/跨时区回调时钟时可能出现负差值，忽略而非倒扣已累计时长
+    if (delta > 0) _accumMs += delta;
     _resumedAt = null;
     // 立刻落一次库：进程在后台被系统杀掉时，这段时长不至于白数字化。
     // 走同一条队列，收尾那次写一定排在它后面，最终值不会被它盖掉。
@@ -245,7 +247,10 @@ class StudyTimer with WidgetsBindingObserver {
     int granularity = granularity,
   }) {
     var ms = accumMs;
-    if (resumedAt != null) ms += nowMs - resumedAt;
+    if (resumedAt != null) {
+      final delta = nowMs - resumedAt;
+      if (delta > 0) ms += delta;
+    }
     final capMs = capSeconds * 1000;
     if (ms > capMs) ms = capMs;
     if (ms <= 0) return 0;

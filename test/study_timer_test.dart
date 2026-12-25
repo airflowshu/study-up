@@ -116,6 +116,17 @@ void main() {
         0,
       );
     });
+
+    test('系统时钟回拨（nowMs < resumedAt）不会倒扣已累计时长', () {
+      expect(
+        StudyTimer.effectiveSeconds(
+          accumMs: 60000,
+          resumedAt: now + 30000,
+          nowMs: now,
+        ),
+        60,
+      );
+    });
   });
 
   group('常量口径', () {

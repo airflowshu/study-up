@@ -11,9 +11,19 @@ class LocalDb {
   LocalDb._();
   static final LocalDb instance = LocalDb._();
   Database? _db;
+  Future<Database>? _opening;
 
-  Future<Database> get db async {
-    if (_db != null) return _db!;
+  Future<Database> get db {
+    final existing = _db;
+    if (existing != null) return Future<Database>.value(existing);
+    final inFlight = _opening;
+    if (inFlight != null) return inFlight;
+    final fut = _initDb().whenComplete(() => _opening = null);
+    _opening = fut;
+    return fut;
+  }
+
+  Future<Database> _initDb() async {
     final dir = await getDatabasesPath();
     final path = p.join(dir, 'homework.db');
     try {
@@ -53,26 +63,33 @@ class LocalDb {
     );
     if (rows.isNotEmpty && rows.first['value'] == '2') return false;
 
-    await database.delete('homework');
-    await database.delete('children');
-    await database.delete('homework_sessions');
-    await database.delete('deleted_children');
-    await database.delete('meta');
+    await database.transaction((txn) async {
+      await txn.delete('homework');
+      await txn.delete('children');
+      await txn.delete('homework_sessions');
+      await txn.delete('deleted_children');
+      await txn.delete('meta');
+      await txn.insert(
+        'meta',
+        {'key': 'schema_epoch', 'value': '2'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('cb_token');
     await prefs.remove('cb_refresh_token');
     await prefs.remove('cb_expire_at');
 
-    await database.insert('meta', {'key': 'schema_epoch', 'value': '2'});
     debugPrint('[local_db] 已清理旧后端数据，等待重新登录');
     return true;
   }
 
   /// 按当前 schema 打开库（首次建库走 onCreate，老库走 onUpgrade）。
-  static Future<Database> _open(String path) {    return openDatabase(
+  static Future<Database> _open(String path) {
+    return openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE children(
@@ -114,8 +131,11 @@ class LocalDb {
             value TEXT NOT NULL
           )
         ''');
+        // 新装直接落 epoch=2，避免首次冷启动白跑一轮清表迁移
+        await db.insert('meta', {'key': 'schema_epoch', 'value': '2'});
         await _createSessions(db);
         await _createChildTombstones(db);
+        await _createV7Indexes(db);
       },
       // v1 → v2：加云存储 key 列。用户已装的机器上旧数据必须保留，
       // 所以只加列，不重建表。
@@ -123,6 +143,7 @@ class LocalDb {
       // v3 → v4：加 family_id 列 + 孩子删除墓碑表。
       // v4 → v5：加附件列（PDF/DOCX 文件与链接卡片的 JSON 数组）。
       // v5 → v6：加定时二次提醒列（remind_at / remind_sent_at）。
+      // v6 → v7：补待同步局部索引与未删作业覆盖索引，消除全表扫描。
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _addColumnIfMissing(
@@ -150,6 +171,9 @@ class LocalDb {
         if (oldVersion < 6) {
           await _addColumnIfMissing(db, 'homework', 'remind_at', 'INTEGER');
           await _addColumnIfMissing(db, 'homework', 'remind_sent_at', 'INTEGER');
+        }
+        if (oldVersion < 7) {
+          await _createV7Indexes(db);
         }
       },
     );
@@ -242,8 +266,24 @@ class LocalDb {
     );
   }
 
+  static Future<void> _createV7Indexes(Database db) async {
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_homework_child_del_date '
+      'ON homework(child_id, is_deleted, date, created_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_homework_pending '
+      'ON homework(child_id) WHERE pending_sync = 1',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_session_pending '
+      'ON homework_sessions(child_id) WHERE pending_sync = 1',
+    );
+  }
+
   Future<void> close() async {
     await _db?.close();
     _db = null;
+    _opening = null;
   }
 }

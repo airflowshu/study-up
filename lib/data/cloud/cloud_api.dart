@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -18,6 +19,7 @@ class CloudException implements Exception {
     this.detail,
     this.status,
     this.authMissing = false,
+    this.isNetworkError = false,
   });
   final String message;
   final String? detail;
@@ -29,6 +31,9 @@ class CloudException implements Exception {
   /// 上层据此决定是「等网络恢复」还是「该重新登录了」——
   /// 两者不能混，否则用户会对着一条永远点不掉的红条干瞪眼。
   final bool authMissing;
+
+  /// 是否因网络断连/超时引发。随异常实例携带，避免并发请求互相踩踏单例标志位。
+  final bool isNetworkError;
 
   bool get isNotFound => status == 404;
   bool get isUnauthorized => status == 401;
@@ -79,6 +84,7 @@ class CloudApi {
   String _deviceId = '';
   bool _loaded = false;
   Future<bool>? _authInFlight;
+  Future<_RefreshOutcome>? _refreshInFlight;
   bool _storageConfigLoaded = false;
   Future<void>? _storageConfigInFlight;
 
@@ -238,23 +244,39 @@ class CloudApi {
     );
   }
 
-  /// 退出登录。先清本地再通知服务端——用户点了退出就必须退出去。
-  Future<void> signOut() async {
+  /// 同步捕获当前会话凭证并立即清空本地持久化令牌。
+  ///
+  /// 退出登录/清空本机数据时先调这个再切 UI，随后把捕获到的旧凭证传给
+  /// [revokeRemoteSession] 在后台吊销——即使注销请求慢于用户快速重新登录，
+  /// 也绝不会误清掉新会话的 token。
+  Future<({String? accessToken, String? refreshToken})>
+      captureAndClearSession() async {
     await _load();
-    final refreshToken = _refreshToken;
+    final captured = (accessToken: _token, refreshToken: _refreshToken);
     await _clearSession();
+    return captured;
+  }
+
+  /// 用已捕获的旧凭证在后台吊销服务端会话（不触碰当前实例里的活跃会话）。
+  Future<void> revokeRemoteSession({String? refreshToken}) async {
     if (refreshToken == null || refreshToken.isEmpty) return;
     try {
-      await http
+      await _http
           .post(
             Uri.parse('${CloudConfig.baseUrl}/auth/v1/signout'),
-            headers: {'Content-Type': 'application/json'},
+            headers: const {'Content-Type': 'application/json'},
             body: jsonEncode({'refresh_token': refreshToken}),
           )
           .timeout(const Duration(seconds: 10));
     } catch (_) {
       // 网络问题不影响本地退出
     }
+  }
+
+  /// 退出登录。先清本地再通知服务端——用户点了退出就必须退出去。
+  Future<void> signOut() async {
+    final captured = await captureAndClearSession();
+    await revokeRemoteSession(refreshToken: captured.refreshToken);
   }
 
   Future<Map<String, dynamic>> _postPublic(
@@ -266,7 +288,7 @@ class CloudApi {
 
     late http.Response res;
     try {
-      res = await http
+      res = await _http
           .post(
             Uri.parse('${CloudConfig.baseUrl}$path'),
             headers: {
@@ -283,7 +305,11 @@ class CloudApi {
       lastErrorWasNetwork = false;
     } catch (e) {
       lastErrorWasNetwork = true;
-      throw CloudException('连不上服务，检查一下网络或服务器是否在运行', detail: '$e');
+      throw CloudException(
+        '连不上服务，检查一下网络或服务器是否在运行',
+        detail: '$e',
+        isNetworkError: true,
+      );
     }
 
     if (res.statusCode >= 400) {
@@ -318,7 +344,23 @@ class CloudApi {
   /// 用户明明登录着，却因为一次网关错误被永久踢成未登录，且再也登不回来。
   _RefreshOutcome _refreshOutcome = _RefreshOutcome.rejected;
 
-  Future<_RefreshOutcome> _refresh() async {
+  /// 并发去重刷新：多路并发请求同时撞到 401 时共享一次 refresh，
+  /// 若其它请求已经把 token 换新，直接复用新 token 不再重复打服务端。
+  Future<_RefreshOutcome> _refresh({String? failedAccessToken}) {
+    if (failedAccessToken != null &&
+        _token != null &&
+        _token!.isNotEmpty &&
+        _token != failedAccessToken) {
+      return Future<_RefreshOutcome>.value(_RefreshOutcome.ok);
+    }
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final fut = _refreshInner().whenComplete(() => _refreshInFlight = null);
+    _refreshInFlight = fut;
+    return fut;
+  }
+
+  Future<_RefreshOutcome> _refreshInner() async {
     final token = _refreshToken;
     if (token == null || token.isEmpty) {
       _refreshOutcome = _RefreshOutcome.rejected;
@@ -326,19 +368,23 @@ class CloudApi {
       return _RefreshOutcome.rejected;
     }
     try {
-      final res = await http
+      final encoded = jsonEncode({
+        'grant_type': 'refresh_token',
+        'refresh_token': token,
+      });
+      final res = await _http
           .post(
             Uri.parse('${CloudConfig.baseUrl}/auth/v1/token'),
             headers: {
               'Content-Type': 'application/json',
               'x-device-id': _deviceId,
             },
-            body: jsonEncode({
-              'grant_type': 'refresh_token',
-              'refresh_token': token,
-            }),
+            body: encoded,
           )
           .timeout(const Duration(seconds: 20));
+      requestCount++;
+      bytesOut += utf8.encode(encoded).length;
+      bytesIn += res.bodyBytes.length;
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final body = jsonDecode(utf8.decode(res.bodyBytes));
@@ -390,7 +436,7 @@ class CloudApi {
   }) async {
     if (!await ensureAuth()) {
       if (lastAuthFailureWasNetwork) {
-        throw CloudException('连不上网，稍后自动重试');
+        throw CloudException('连不上网，稍后自动重试', isNetworkError: true);
       }
       throw CloudException(
         '登录已失效，请重新登录',
@@ -398,10 +444,11 @@ class CloudApi {
       );
     }
 
+    final usedToken = _token;
     final headers = <String, String>{
       'x-device-id': _deviceId,
       'Accept': 'application/json',
-      'Authorization': 'Bearer $_token',
+      'Authorization': 'Bearer $usedToken',
       if (jsonBody != null) 'Content-Type': 'application/json; charset=utf-8',
       ...?extraHeaders,
     };
@@ -414,19 +461,27 @@ class CloudApi {
       } else if (rawBody != null) {
         req.bodyBytes = rawBody;
       }
-      final streamed = await _http.send(req).timeout(timeout);
-      res = await http.Response.fromStream(streamed);
+      // 端到端超时同时覆盖响应头与响应体读取，避免弱网断流卡死整条同步链
+      res = await (() async {
+        final streamed = await _http.send(req);
+        return http.Response.fromStream(streamed);
+      })()
+          .timeout(timeout);
       requestCount++;
       bytesOut += req.contentLength;
       bytesIn += res.bodyBytes.length;
       lastErrorWasNetwork = false;
     } catch (e) {
       lastErrorWasNetwork = true;
-      throw CloudException('网络不稳定，稍后会自动重试', detail: '$e');
+      throw CloudException(
+        '网络不稳定，稍后会自动重试',
+        detail: '$e',
+        isNetworkError: true,
+      );
     }
 
     if (res.statusCode == 401 && allowRetry) {
-      final outcome = await _refresh();
+      final outcome = await _refresh(failedAccessToken: usedToken);
       if (outcome == _RefreshOutcome.ok) {
         return _send(
           method,
@@ -440,7 +495,7 @@ class CloudApi {
       }
       if (outcome == _RefreshOutcome.transient) {
         // 刷新时网络断了：token 还在，别把用户登出。等下一轮自动重试。
-        throw CloudException('连不上网，稍后自动重试');
+        throw CloudException('连不上网，稍后自动重试', isNetworkError: true);
       }
       await _clearSession();
       onAuthLost?.call();
@@ -496,16 +551,22 @@ class CloudApi {
     final uri = Uri.parse('${CloudConfig.restUrl}/$table')
         .replace(queryParameters: params.isEmpty ? null : params);
     try {
-      final res = await http
-          .get(uri, headers: {'Accept': 'application/json'})
+      final res = await _http
+          .get(uri, headers: const {'Accept': 'application/json'})
           .timeout(const Duration(seconds: 20));
+      requestCount++;
+      bytesIn += res.bodyBytes.length;
       if (res.statusCode >= 400) {
-        throw CloudException(_errorMessage(res));
+        throw CloudException(_errorMessage(res), status: res.statusCode);
       }
       return _asList(res);
     } catch (e) {
       if (e is CloudException) rethrow;
-      throw CloudException('网络不稳定，稍后会自动重试', detail: '$e');
+      throw CloudException(
+        '网络不稳定，稍后会自动重试',
+        detail: '$e',
+        isNetworkError: true,
+      );
     }
   }
 
@@ -621,8 +682,9 @@ class CloudApi {
   Future<void> uploadFile(
     String key,
     File file,
-    String contentType,
-  ) async {
+    String contentType, {
+    bool allowRetry = true,
+  }) async {
     final length = await file.length();
     if (await _uploadFileToCos(key, file, length, contentType)) return;
 
@@ -630,42 +692,69 @@ class CloudApi {
       throw CloudException(
         lastAuthFailureWasNetwork ? '连不上网，稍后自动重试' : '登录已失效，请重新登录',
         authMissing: !lastAuthFailureWasNetwork,
+        isNetworkError: lastAuthFailureWasNetwork,
       );
     }
 
+    final usedToken = _token;
     final uri = Uri.parse(
         '${CloudConfig.baseUrl}/v1/storages/object/${CloudConfig.bucket}/$key');
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30);
     try {
-      final request = await client.postUrl(uri);
-      request.headers.set('Authorization', 'Bearer $_token');
-      request.headers.set('x-device-id', _deviceId);
-      request.headers.set('Content-Type', contentType);
-      request.headers.set('Accept', 'application/json');
-      request.contentLength = length;
-      await request.addStream(file.openRead());
-      final response =
-          await request.close().timeout(const Duration(minutes: 5));
-      final bodyText = await response.transform(utf8.decoder).join();
+      final result = await (() async {
+        final request = await client.postUrl(uri);
+        request.headers.set('Authorization', 'Bearer $usedToken');
+        request.headers.set('x-device-id', _deviceId);
+        request.headers.set('Content-Type', contentType);
+        request.headers.set('Accept', 'application/json');
+        request.contentLength = length;
+        await request.addStream(file.openRead());
+        final response = await request.close();
+        final bodyText = await response.transform(utf8.decoder).join();
+        return (status: response.statusCode, body: bodyText);
+      })()
+          .timeout(
+        const Duration(minutes: 5),
+        onTimeout: () {
+          client.close(force: true);
+          throw TimeoutException('文件上传超时');
+        },
+      );
       requestCount++;
       bytesOut += length;
-      bytesIn += utf8.encode(bodyText).length;
+      bytesIn += utf8.encode(result.body).length;
       lastErrorWasNetwork = false;
-      if (response.statusCode >= 400) {
+      if (result.status == 401 && allowRetry) {
+        final outcome = await _refresh(failedAccessToken: usedToken);
+        if (outcome == _RefreshOutcome.ok) {
+          return uploadFile(key, file, contentType, allowRetry: false);
+        }
+        if (outcome == _RefreshOutcome.transient) {
+          throw CloudException('连不上网，稍后自动重试', isNetworkError: true);
+        }
+        await _clearSession();
+        onAuthLost?.call();
+        throw CloudException('登录已失效，请重新登录', authMissing: true);
+      }
+      if (result.status >= 400) {
         throw CloudException(
-          '文件上传失败（${response.statusCode}）',
-          detail: bodyText,
-          status: response.statusCode,
+          '文件上传失败（${result.status}）',
+          detail: result.body,
+          status: result.status,
         );
       }
     } on CloudException {
       rethrow;
     } catch (e) {
       lastErrorWasNetwork = true;
-      throw CloudException('网络不稳定，稍后会自动重试', detail: '$e');
+      throw CloudException(
+        '网络不稳定，稍后会自动重试',
+        detail: '$e',
+        isNetworkError: true,
+      );
     } finally {
-      client.close();
+      client.close(force: true);
     }
   }
 
@@ -702,24 +791,33 @@ class CloudApi {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 30);
       try {
-        final request = await client.putUrl(Uri.parse(uploadUrl));
-        headers.forEach((k, v) => request.headers.set(k, v));
-        // COS PUT 必须带精确 Content-Length（不走 chunked）
-        request.contentLength = length;
-        await request.addStream(file.openRead());
-        final response =
-            await request.close().timeout(const Duration(minutes: 5));
-        final respBody = await response.transform(utf8.decoder).join();
+        final result = await (() async {
+          final request = await client.putUrl(Uri.parse(uploadUrl));
+          headers.forEach((k, v) => request.headers.set(k, v));
+          // COS PUT 必须带精确 Content-Length（不走 chunked）
+          request.contentLength = length;
+          await request.addStream(file.openRead());
+          final response = await request.close();
+          final respBody = await response.transform(utf8.decoder).join();
+          return (status: response.statusCode, body: respBody);
+        })()
+            .timeout(
+          const Duration(minutes: 5),
+          onTimeout: () {
+            client.close(force: true);
+            throw TimeoutException('COS 上传超时');
+          },
+        );
         requestCount++;
         bytesOut += length;
-        bytesIn += utf8.encode(respBody).length;
-        if (response.statusCode >= 200 && response.statusCode < 300) {
+        bytesIn += utf8.encode(result.body).length;
+        if (result.status >= 200 && result.status < 300) {
           return true;
         }
-        debugPrint('cos stream put ${response.statusCode}: $respBody');
+        debugPrint('cos stream put ${result.status}: ${result.body}');
         return false;
       } finally {
-        client.close();
+        client.close(force: true);
       }
     } catch (e) {
       debugPrint('cos stream put failed: $e');
@@ -782,10 +880,14 @@ class CloudApi {
       final put = http.Request('PUT', Uri.parse(uploadUrl))
         ..headers.addAll(headers)
         ..bodyBytes = bytes;
-      final streamed = await _http
-          .send(put)
+      final resp = await (() async {
+        final streamed = await _http.send(put);
+        return http.Response.fromStream(streamed);
+      })()
           .timeout(const Duration(seconds: 120));
-      final resp = await http.Response.fromStream(streamed);
+      requestCount++;
+      bytesOut += bytes.length;
+      bytesIn += resp.bodyBytes.length;
       if (resp.statusCode >= 200 && resp.statusCode < 300) return true;
       debugPrint('cos put ${resp.statusCode}: ${resp.body}');
       return false;
@@ -795,28 +897,41 @@ class CloudApi {
     }
   }
 
-  /// 下载一张图。
+  /// 下载一张图或文档。
   ///
-  /// 之前图片是公开直链，`Image.network` 或裸 http.get 就能取；
-  /// 现在仍公开读，但统一走这里是为了复用 401 重试和流量记账——
-  /// 图片是流量最大的一块，漏记会让设置页的数字失真。
-  Future<List<int>> downloadImage(String key) async {
-    final uri = Uri.parse(CloudConfig.imageUrl(key));
+  /// 优先直连 COS（跳过 Cloudflare Tunnel → NAS 302 跳转），复用全进程 `_http` 长连接；
+  /// 若老资源仅存于 NAS（COS 返回 404），自动回退到本站通道。
+  Future<List<int>> downloadImage(
+    String key, {
+    Duration timeout = const Duration(seconds: 45),
+  }) async {
+    final directUrl = CloudConfig.mediaUrl(key);
+    final fallbackUrl = CloudConfig.imageUrl(key);
     try {
-      final res = await http
-          .get(uri, headers: {'x-device-id': _deviceId})
-          .timeout(const Duration(seconds: 30));
+      var res = await _http
+          .get(Uri.parse(directUrl), headers: {'x-device-id': _deviceId})
+          .timeout(timeout);
+      if (res.statusCode == 404 && directUrl != fallbackUrl) {
+        res = await _http
+            .get(Uri.parse(fallbackUrl), headers: {'x-device-id': _deviceId})
+            .timeout(timeout);
+      }
       if (res.statusCode >= 400) {
-        throw CloudException('图片下载失败（${res.statusCode}）');
+        throw CloudException(
+          '图片下载失败（${res.statusCode}）',
+          status: res.statusCode,
+        );
       }
       countImageDownload(res.bodyBytes.length);
-      lastErrorWasNetwork = false;
       return res.bodyBytes;
     } on CloudException {
       rethrow;
     } catch (e) {
-      lastErrorWasNetwork = true;
-      throw CloudException('网络不稳定，稍后会自动重试', detail: '$e');
+      throw CloudException(
+        '网络不稳定，稍后会自动重试',
+        detail: '$e',
+        isNetworkError: true,
+      );
     }
   }
 
@@ -847,9 +962,31 @@ class CloudApi {
 
   /// 孩子退出登录前注销当前设备的 FCM 令牌。
   /// 失败不抛异常：退出登录必须总是能退掉，且服务端 signout 还会按 device_id 兜底清理。
-  Future<void> unregisterPushToken({String? token}) async {
+  /// 支持显式传入 [accessToken]，供退出后后台注销使用，不与新会话互相干扰。
+  Future<void> unregisterPushToken({
+    String? token,
+    String? accessToken,
+  }) async {
     try {
       final uri = Uri.parse('${CloudConfig.baseUrl}/v1/push/token');
+      if (accessToken != null && accessToken.isNotEmpty) {
+        final req = http.Request('DELETE', uri)
+          ..headers.addAll({
+            'Content-Type': 'application/json; charset=utf-8',
+            'Accept': 'application/json',
+            'x-device-id': _deviceId,
+            'Authorization': 'Bearer $accessToken',
+          })
+          ..bodyBytes = utf8.encode(jsonEncode({
+            if (token != null && token.isNotEmpty) 'token': token,
+          }));
+        await (() async {
+          final streamed = await _http.send(req);
+          await http.Response.fromStream(streamed);
+        })()
+            .timeout(const Duration(seconds: 10));
+        return;
+      }
       await _send(
         'DELETE',
         uri,

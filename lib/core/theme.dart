@@ -328,16 +328,18 @@ class AppText {
 }
 
 /// 系统状态栏样式。深色主题要浅色图标，否则时间和电量在深底上看不见。
-SystemUiOverlayStyle appOverlayStyle() => SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarIconBrightness:
-          AppColors.isDark ? Brightness.light : Brightness.dark, // Android
-      statusBarBrightness:
-          AppColors.isDark ? Brightness.dark : Brightness.light, // iOS
-      systemNavigationBarColor: AppColors.pageBg,
-      systemNavigationBarIconBrightness:
-          AppColors.isDark ? Brightness.light : Brightness.dark,
-    );
+SystemUiOverlayStyle appOverlayStyle({Brightness? brightness}) {
+  final dark = (brightness ?? AppColors.brightness) == Brightness.dark;
+  final palette = dark ? _darkPalette : _lightPalette;
+  return SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: dark ? Brightness.light : Brightness.dark, // Android
+    statusBarBrightness: dark ? Brightness.dark : Brightness.light, // iOS
+    systemNavigationBarColor: palette.pageBg,
+    systemNavigationBarIconBrightness:
+        dark ? Brightness.light : Brightness.dark,
+  );
+}
 
 /// 把当前调色板对应的状态栏样式下发给系统。
 ///
@@ -346,103 +348,124 @@ void applySystemOverlay() {
   SystemChrome.setSystemUIOverlayStyle(appOverlayStyle());
 }
 
-class AppTheme {
-  static ThemeData light() => _build(Brightness.light);
+/// 全屏沉浸媒体（全屏看图 / 视频播放）计数。
+/// 大于 0 时 `_AppFrame` 收起顶部浅色状态栏垫片与离线提示条，避免在浅色模式下
+/// 黑底媒体页顶部露出浅色白条遮住白色状态栏文字。
+class ImmersiveOverlay {
+  ImmersiveOverlay._();
 
-  static ThemeData dark() => _build(Brightness.dark);
+  static final ValueNotifier<int> count = ValueNotifier<int>(0);
+
+  static bool get active => count.value > 0;
+
+  static void enter() => count.value++;
+
+  static void leave() {
+    if (count.value > 0) count.value--;
+  }
+}
+
+class AppTheme {
+  static final ThemeData _lightTheme = _build(Brightness.light);
+  static final ThemeData _darkTheme = _build(Brightness.dark);
+
+  static ThemeData light() => _lightTheme;
+
+  static ThemeData dark() => _darkTheme;
 
   static ThemeData _build(Brightness brightness) {
     final dark = brightness == Brightness.dark;
+    final p = dark ? _darkPalette : _lightPalette;
     final scheme = ColorScheme.fromSeed(
-      seedColor: AppColors.primary,
+      seedColor: p.primary,
       brightness: brightness,
     );
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme.copyWith(
-        primary: AppColors.primary,
-        onPrimary: AppColors.onAccent,
-        surface: AppColors.card,
-        onSurface: AppColors.textPrimary,
-        error: AppColors.danger,
+        primary: p.primary,
+        onPrimary: p.onAccent,
+        surface: p.card,
+        onSurface: p.textPrimary,
+        error: p.danger,
       ),
-      scaffoldBackgroundColor: AppColors.pageBg,
-      canvasColor: AppColors.pageBg,
+      scaffoldBackgroundColor: p.pageBg,
+      canvasColor: p.pageBg,
       fontFamily: null,
       appBarTheme: AppBarTheme(
-        backgroundColor: AppColors.pageBg,
+        backgroundColor: p.pageBg,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         centerTitle: false,
         // 系统状态栏是画在 Flutter 之上的不透明层，用 ColoredBox 涂是涂不到的，
         // 只能从这里下发。不写的话系统跟随深色模式，会出现黑底白字，
         // 跟界面完全脱节。
-        systemOverlayStyle: appOverlayStyle(),
+        systemOverlayStyle: appOverlayStyle(brightness: brightness),
         titleTextStyle: TextStyle(
-          color: AppColors.textPrimary,
+          color: p.textPrimary,
           fontSize: AppText.title,
           fontWeight: FontWeight.w600,
         ),
-        iconTheme: IconThemeData(color: AppColors.textPrimary),
+        iconTheme: IconThemeData(color: p.textPrimary),
       ),
       cardTheme: CardTheme(
-        color: AppColors.card,
+        color: p.card,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.md),
-          side: BorderSide(color: AppColors.border),
+          side: BorderSide(color: p.border),
         ),
       ),
       dialogTheme: DialogTheme(
-        backgroundColor: AppColors.card,
+        backgroundColor: p.card,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.lg),
         ),
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: AppColors.card,
+        backgroundColor: p.card,
         surfaceTintColor: Colors.transparent,
       ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: AppColors.navBg,
-        indicatorColor: AppColors.primarySoft,
+        backgroundColor: p.navBg,
+        indicatorColor: p.primarySoft,
         elevation: 0,
         height: 62,
         labelTextStyle: WidgetStateProperty.all(
           TextStyle(
             fontSize: AppText.caption,
             fontWeight: FontWeight.w500,
-            color: AppColors.textSecondary,
+            color: p.textSecondary,
           ),
         ),
         iconTheme: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return IconThemeData(
-            color: selected ? AppColors.primaryInk : AppColors.textTertiary,
+            color: selected ? p.primaryInk : p.textTertiary,
             size: 22,
           );
         }),
       ),
       navigationRailTheme: NavigationRailThemeData(
-        backgroundColor: AppColors.navBg,
-        indicatorColor: AppColors.primarySoft,
+        backgroundColor: p.navBg,
+        indicatorColor: p.primarySoft,
         labelType: NavigationRailLabelType.all,
-        unselectedLabelTextStyle: TextStyle(color: AppColors.textSecondary),
-        selectedLabelTextStyle: TextStyle(color: AppColors.primaryInk),
+        unselectedLabelTextStyle: TextStyle(color: p.textSecondary),
+        selectedLabelTextStyle: TextStyle(color: p.primaryInk),
       ),
       dividerTheme: DividerThemeData(
-        color: AppColors.border,
+        color: p.border,
         thickness: 1,
         space: 1,
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           minimumSize: const Size.fromHeight(50),
-          backgroundColor: AppColors.primary,
-          foregroundColor: AppColors.onAccent,
+          backgroundColor: p.primary,
+          foregroundColor: p.onAccent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppRadius.md),
           ),
@@ -455,8 +478,8 @@ class AppTheme {
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           minimumSize: const Size.fromHeight(50),
-          foregroundColor: AppColors.textPrimary,
-          side: BorderSide(color: AppColors.border),
+          foregroundColor: p.textPrimary,
+          side: BorderSide(color: p.border),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppRadius.md),
           ),
@@ -464,7 +487,7 @@ class AppTheme {
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: AppColors.primaryInk,
+          foregroundColor: p.primaryInk,
           textStyle: const TextStyle(
             fontSize: AppText.label,
             fontWeight: FontWeight.w600,
@@ -473,50 +496,46 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: AppColors.inputFill,
+        fillColor: p.inputFill,
         contentPadding:
             const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.sm),
-          borderSide: BorderSide(color: AppColors.border),
+          borderSide: BorderSide(color: p.border),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.sm),
-          borderSide: BorderSide(color: AppColors.border),
+          borderSide: BorderSide(color: p.border),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.sm),
-          borderSide: BorderSide(color: AppColors.primary, width: 1.5),
+          borderSide: BorderSide(color: p.primary, width: 1.5),
         ),
         errorBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadius.sm),
-          borderSide: BorderSide(color: AppColors.danger),
+          borderSide: BorderSide(color: p.danger),
         ),
-        hintStyle: TextStyle(color: AppColors.textDisabled),
-        labelStyle: TextStyle(color: AppColors.textSecondary),
+        hintStyle: TextStyle(color: p.textDisabled),
+        labelStyle: TextStyle(color: p.textSecondary),
       ),
       checkboxTheme: CheckboxThemeData(
-        side: BorderSide(color: AppColors.borderStrong, width: 1.5),
+        side: BorderSide(color: p.borderStrong, width: 1.5),
       ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.selected)
-                ? AppColors.onAccent
-                : AppColors.textTertiary),
+            s.contains(WidgetState.selected) ? p.onAccent : p.textTertiary),
         trackColor: WidgetStateProperty.resolveWith((s) =>
-            s.contains(WidgetState.selected)
-                ? AppColors.primary
-                : AppColors.surface3),
+            s.contains(WidgetState.selected) ? p.primary : p.surface3),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
-        backgroundColor: dark ? AppColors.surface3 : const Color(0xFF2B2F3A),
+        backgroundColor: dark ? p.surface3 : const Color(0xFF2B2F3A),
         contentTextStyle: const TextStyle(color: Colors.white),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.sm),
         ),
       ),
-      iconTheme: IconThemeData(color: AppColors.textSecondary),
+      iconTheme: IconThemeData(color: p.textSecondary),
       extensions: const [],
     );
   }

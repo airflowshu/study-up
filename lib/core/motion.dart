@@ -87,13 +87,18 @@ class _EntranceGroupState extends State<EntranceGroup>
     vsync: this,
     duration: AppMotion.entrance,
   );
+  bool _started = false;
 
   @override
-  void initState() {
-    super.initState();
-    // initState 里 forward 是安全的：控制器只会在下一帧开始 tick，
-    // 不会在 build 阶段同步触发重建。
-    _c.forward();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (AppMotion.reduced(context)) {
+      _c.value = 1;
+    } else {
+      _c.forward();
+    }
   }
 
   @override
@@ -153,8 +158,11 @@ class Entrance extends StatelessWidget {
   Widget build(BuildContext context) {
     final scope = context.dependOnInheritedWidgetOfExactType<_EntranceScope>();
     if (scope == null) return child;
-    // 减弱动画：直接给终态，连 AnimatedBuilder 都不挂。
-    if (AppMotion.reduced(context)) return child;
+    // 减弱动画或整组入场已完成：直接给终态，连 AnimatedBuilder 都不挂，
+    // 避免滚动进来的新卡片再白白挂一层动画监听。
+    if (AppMotion.reduced(context) || scope.controller.isCompleted) {
+      return child;
+    }
 
     final capped = index < 0
         ? 0
@@ -210,11 +218,18 @@ class _RevealOnMountState extends State<RevealOnMount>
     vsync: this,
     duration: widget.duration,
   );
+  bool _started = false;
 
   @override
-  void initState() {
-    super.initState();
-    _c.forward();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (AppMotion.reduced(context)) {
+      _c.value = 1;
+    } else {
+      _c.forward();
+    }
   }
 
   @override

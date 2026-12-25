@@ -143,8 +143,8 @@ List<BodyBlock> parseBody(String content, int imageCount) {
     if (group.isEmpty) {
       // 图片前的文字先出块
       flushText();
-    } else if (between.trim().isEmpty) {
-      // 和上一张紧挨着（中间只有空白）：并进同一组，才能折叠成「展开 N」
+    } else if (buf.toString().trim().isEmpty) {
+      // 和上一张紧挨着（中间只有空白，且未夹杂无效/重复标记的残留文字）：并进同一组
       buf.clear();
     } else {
       flushGroup();
@@ -219,6 +219,16 @@ String removeImageMarker(String content, int index) {
     if (idx > index) return imageMarker(idx - 1);
     return m.group(0)!;
   });
+}
+
+/// 清空全部图片时一并移除正文里的所有 `[图N]` 标记并整理多余空行。
+String stripImageMarkers(String content) {
+  final stripped = content.replaceAll(_markerOrFragment, '');
+  return stripped
+      .replaceAll(RegExp(r'\r\n?'), '\n')
+      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
 }
 
 // ---------------- 剪贴板 HTML → 图片位置 ----------------

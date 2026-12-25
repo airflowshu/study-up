@@ -48,6 +48,7 @@ Future<LinkPreview?> fetchLinkPreview(String url) async {
           'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8'
       ..headers['Accept-Language'] = 'zh-CN,zh;q=0.9';
 
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
     final res = await client
         .send(req)
         .timeout(const Duration(seconds: 5));
@@ -64,9 +65,18 @@ Future<LinkPreview?> fetchLinkPreview(String url) async {
 
     const limit = 256 * 1024;
     final buf = BytesBuilder(copy: false);
-    await for (final chunk in res.stream.timeout(const Duration(seconds: 5))) {
-      buf.add(chunk);
-      if (buf.length >= limit) break;
+    final iter = StreamIterator<List<int>>(res.stream);
+    try {
+      while (true) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        final hasNext = await iter.moveNext().timeout(remaining);
+        if (!hasNext) break;
+        buf.add(iter.current);
+        if (buf.length >= limit) break;
+      }
+    } finally {
+      unawaited(iter.cancel().catchError((Object _) {}));
     }
     final html = _decode(buf.takeBytes());
     return _parse(html, uri);
@@ -111,13 +121,22 @@ LinkPreview _parse(String html, Uri pageUri) {
       metas['description'] ??
       '';
 
-  var image = metas['og:image'] ??
-      metas['og:image:url'] ??
-      metas['twitter:image'] ??
-      '';
-  // 相对路径要补全，否则孩子端 Image.network 直接 400
-  if (image.isNotEmpty && !image.startsWith('http')) {
-    image = pageUri.resolve(image).toString();
+  var image = _entities(
+    metas['og:image'] ??
+        metas['og:image:url'] ??
+        metas['twitter:image'] ??
+        '',
+  ).trim();
+  // 相对路径要补全，畸形 og:image 或非 http(s) 协议直接丢弃封面而不影响文字预览
+  if (image.isNotEmpty) {
+    try {
+      final resolved = pageUri.resolve(image);
+      image = (resolved.scheme == 'http' || resolved.scheme == 'https')
+          ? resolved.toString()
+          : '';
+    } catch (_) {
+      image = '';
+    }
   }
 
   final site = metas['og:site_name'] ?? pageUri.host;
@@ -126,7 +145,7 @@ LinkPreview _parse(String html, Uri pageUri) {
     title: _clean(title),
     desc: _clean(desc),
     site: _clean(site),
-    image: image.trim(),
+    image: image,
   );
 }
 
@@ -137,7 +156,7 @@ String? _attr(String tag, String name) {
     caseSensitive: false,
   ).firstMatch(tag);
   if (m == null) return null;
-  return _entities(m.group(1) ?? m.group(2) ?? '');
+  return m.group(1) ?? m.group(2) ?? '';
 }
 
 /// 折叠空白 + 常见实体还原。标题里带换行会让卡片高度乱跳。
@@ -146,14 +165,26 @@ String _clean(String s) =>
 
 String _entities(String s) {
   if (!s.contains('&')) return s;
-  return s
-      .replaceAll('&amp;', '&')
+  var out = s
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
       .replaceAll('&#39;', "'")
       .replaceAll('&apos;', "'")
       .replaceAll('&nbsp;', ' ');
+  // 还原十进制 / 十六进制数字实体（如 &#x27; / &#8212; / 中文站常见转义）
+  out = out.replaceAllMapped(
+    RegExp(r'&#(?:x([0-9a-fA-F]+)|(\d+));'),
+    (m) {
+      final hex = m.group(1);
+      final dec = m.group(2);
+      final code = hex != null ? int.tryParse(hex, radix: 16) : int.tryParse(dec ?? '');
+      if (code == null || code <= 0 || code > 0x10FFFF) return m.group(0)!;
+      return String.fromCharCode(code);
+    },
+  );
+  // &amp; 最后还原，避免把 &amp;lt; 二次解成 <
+  return out.replaceAll('&amp;', '&');
 }
 
 /// 从一段文本里抠出第一个 http(s) 链接。

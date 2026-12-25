@@ -489,6 +489,7 @@ class Homework {
 
   Homework copyWith({
     String? familyId,
+    String? date,
     String? subject,
     String? content,
     List<String>? images,
@@ -509,7 +510,7 @@ class Homework {
         id: id,
         childId: childId,
         familyId: familyId ?? this.familyId,
-        date: date,
+        date: date ?? this.date,
         subject: subject ?? this.subject,
         content: content ?? this.content,
         images: images ?? this.images,

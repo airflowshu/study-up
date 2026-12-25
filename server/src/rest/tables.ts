@@ -70,7 +70,7 @@ export const TABLES: Record<string, TableDef> = {
     ],
     read: {
       parent: ['id', 'family_id', 'name', 'color_index', 'created_at', 'updated_at', 'is_deleted'],
-      child: ['id', 'family_id', 'name', 'color_index', 'created_at'],
+      child: ['id', 'family_id', 'name', 'color_index', 'created_at', 'is_deleted'],
       anon: null,
     },
     write: {

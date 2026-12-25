@@ -50,6 +50,20 @@ void main() {
       expect(blocks.length, 3);
       expect(blocks[1].images, [1, 2, 3]);
     });
+
+    test('两个有效标记中间夹杂重复标记或越界标记时，不会吞掉中间文字', () {
+      final dup = parseBody('[图1]\n完成第3页（同[图1]）\n[图2]', 2);
+      expect(dup.length, 3);
+      expect(dup[0].images, [1]);
+      expect(dup[1].text, '完成第3页（同[图1]）');
+      expect(dup[2].images, [2]);
+
+      final oob = parseBody('[图1]\n见[图9]说明\n[图2]', 2);
+      expect(oob.length, 3);
+      expect(oob[0].images, [1]);
+      expect(oob[1].text, '见[图9]说明');
+      expect(oob[2].images, [2]);
+    });
   });
 
   group('normalizeBody', () {
@@ -77,6 +91,15 @@ void main() {
 
     test('删掉最后一张只去掉标记', () {
       expect(removeImageMarker('A[图1]B[图2]', 2), 'A[图1]B');
+    });
+  });
+
+  group('stripImageMarkers', () {
+    test('清空全部图片时移除所有 [图N] 并压掉多余空行，保留 [图片] 与正文', () {
+      expect(stripImageMarkers('第一段\n[图1]\n[图2]\n第二段'), '第一段\n\n第二段');
+      expect(stripImageMarkers('[图1][图2]'), '');
+      expect(stripImageMarkers('A[图1]B[图12]C'), 'ABC');
+      expect(stripImageMarkers('请看[图片]\n[图1]'), '请看[图片]');
     });
   });
 

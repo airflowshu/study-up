@@ -31,9 +31,6 @@ Future<void> main() async {
   // _syncPalette() 统一下发，避免启动时先亮后暗闪一下。
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 
-  // 日历与日期选择器需要中文本地化数据
-  await initializeDateFormatting('zh_CN');
-
   await _bootstrap();
 }
 
@@ -69,32 +66,29 @@ void _tuneImageCache() {
 Future<void> _bootstrap() async {
   final state = AppState(Repository.instance);
   try {
-    // 从 CloudBase 迁到自托管后端后，本地存量数据全部作废（旧家庭 id、旧 token、
-    // 旧作业都指向另一套后端）。这一步必须早于 state.init()，
-    // 否则会先按旧数据把界面拼出来再被打断。
-    await LocalDb.instance.migrateToNewBackend();
-    bootMark('db migrated');
+    // 相互独立的启动初始化并行执行，显著压短冷启动白屏时间：
+    // - 换后端迁移检查（必须早于 state.init）
+    // - 日历中文本地化数据加载
+    // - 本机包版本号读取（设置页和孩子端「我的」展示用）
+    await Future.wait([
+      LocalDb.instance.migrateToNewBackend(),
+      initializeDateFormatting('zh_CN'),
+      UpdateService.instance.ensureLoaded(),
+    ]);
+    bootMark('preflight done');
 
     await state.init();
     bootMark('state.init done');
 
-    // 初始化 FCM 推送：无 GMS 或未配置 google-services.json 时静默跳过，
-    // 绝不阻塞启动；冷启动点击推送打开时在此阶段捕获目标作业。
-    await state.initPush();
-    bootMark('push init done');
-
-    // 预热存储配置（拿 COS 公网前缀）：不阻塞启动，视频流式播放时直接命中 COS。
-    unawaited(CloudApi.instance.loadStorageConfig());
-
-    // 版本号先读出来：设置页和孩子端「我的」都要显示，
-    // 晚读会让这两处先闪一下占位符。
-    // 放在 init 之后：包信息读不到不算致命，别让它拖垮启动。
-    await UpdateService.instance.ensureLoaded();
-    bootMark('update service loaded');
-
     runApp(HomeworkApp(state: state));
     bootMark('runApp called');
+
+    // FCM 推送初始化和 COS 域名预热均不阻塞首帧渲染：
+    // ChildShell 已响应式监听 pendingPushOpen，冷启动点推送进来照常直达详情。
+    unawaited(state.initPush());
+    unawaited(CloudApi.instance.loadStorageConfig());
   } catch (e) {
+    state.dispose();
     runApp(BootFailureApp(error: e, onRetry: _bootstrap));
   }
 }
