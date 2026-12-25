@@ -14,6 +14,8 @@ class StackedImages extends StatefulWidget {
     required this.images,
     this.tile = 84,
     this.maxColumns = 5,
+    this.imageNumbers,
+    this.onTapImage,
   });
 
   final List<String> images;
@@ -22,37 +24,51 @@ class StackedImages extends StatefulWidget {
   /// 展开后网格最多几列
   final int maxColumns;
 
+  /// 富文本多图块传入的全局 1-based 序号
+  final List<int>? imageNumbers;
+
+  /// 富文本多图块传入的点击回调（打开完整作业画廊）
+  final void Function(int index)? onTapImage;
+
   @override
   State<StackedImages> createState() => _StackedImagesState();
 }
 
 class _StackedImagesState extends State<StackedImages> {
   bool _expanded = false;
+  bool _hasToggled = false;
+
+  void _toggleExpanded(bool next) {
+    setState(() {
+      _hasToggled = true;
+      _expanded = next;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     if (widget.images.isEmpty) return const SizedBox.shrink();
-    // 不用 AnimatedSize：它依赖 ticker，放在卡片列表里偶发首帧高度为 0，
-    // 表现为「图片区整个不见」。折叠/展开直接切换，代价小且稳。
-    //
-    // 尺寸保持硬切（不碰布局），但让新到的那一版淡入 170ms：
-    // 硬切会让整块内容「啪」一下换掉，淡入之后读起来是「换了一版」。
+    final showExpanded = _expanded && widget.images.length > 1;
+    final content = showExpanded ? _expandedGrid() : _collapsed(context);
+    // 列表首屏挂载不挂 RevealOnMount（省掉每张卡片独立 ticker）；
+    // 仅用户主动点展开/收起切换版面时轻淡入 170ms。
+    if (!_hasToggled) return content;
     return RevealOnMount(
-      // key 变了才会重播——同一个 key 下反复 setState 不会闪。
-      key: ValueKey(_expanded),
+      key: ValueKey(showExpanded),
       duration: AppMotion.quick,
       offsetY: 0,
       scaleFrom: 0.97,
-      child: _expanded ? _expandedGrid() : _collapsed(),
+      child: content,
     );
   }
 
   // ---------------- 折叠态 ----------------
 
-  Widget _collapsed() {
+  Widget _collapsed(BuildContext context) {
     final images = widget.images;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     if (images.length == 1) {
-      return _thumbTile(0, widget.tile);
+      return _thumbTile(0, widget.tile, dpr);
     }
 
     final depth = images.length >= 3 ? 3 : 2;
@@ -74,7 +90,7 @@ class _StackedImagesState extends State<StackedImages> {
                 width: widget.tile,
                 height: widget.tile,
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: AppColors.card,
                   borderRadius: BorderRadius.circular(AppRadius.sm),
                   border: Border.all(color: AppColors.border),
                   boxShadow: const [
@@ -87,21 +103,33 @@ class _StackedImagesState extends State<StackedImages> {
                 ),
               ),
             ),
-          Positioned(left: 0, top: 0, child: _thumbTile(0, widget.tile)),
           Positioned(
-            left: widget.tile - 46,
-            top: widget.tile - 20,
-            child: _expandBadge(images.length),
+            left: 0,
+            top: 0,
+            width: widget.tile,
+            height: widget.tile,
+            child: Stack(
+              children: [
+                Positioned.fill(child: _thumbTile(0, widget.tile, dpr)),
+                Positioned(
+                  right: 4,
+                  bottom: 4,
+                  child: _expandBadge(images.length),
+                ),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _thumbTile(int index, double size) {
+  Widget _thumbTile(int index, double size, double dpr) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => openImageViewer(context, widget.images, index),
+      onTap: () => widget.onTapImage != null
+          ? widget.onTapImage!(index)
+          : openImageViewer(context, widget.images, index),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(AppRadius.sm),
         child: SizedBox(
@@ -109,7 +137,7 @@ class _StackedImagesState extends State<StackedImages> {
           height: size,
           child: buildImageRef(
             widget.images[index],
-            thumbWidth: (size * 2).round(),
+            thumbWidth: (size * dpr).round().clamp(64, 1024),
           ),
         ),
       ),
@@ -122,34 +150,37 @@ class _StackedImagesState extends State<StackedImages> {
       label: '展开 $count 张图片',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _expanded = true),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-          decoration: BoxDecoration(
-            color: const Color(0xD91A1D26),
-            borderRadius: BorderRadius.circular(AppRadius.xs),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                '展开',
-                style: TextStyle(
-                  fontSize: 10,
-                  color: Colors.white,
-                  fontWeight: FontWeight.w500,
+        onTap: () => _toggleExpanded(true),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 8, top: 8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: const Color(0xD91A1D26),
+              borderRadius: BorderRadius.circular(AppRadius.xs),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '展开',
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: Colors.white,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 2),
-              Text(
-                '$count',
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
+                const SizedBox(width: 2),
+                Text(
+                  '$count',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -162,19 +193,24 @@ class _StackedImagesState extends State<StackedImages> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ImageGrid(images: widget.images, maxColumns: widget.maxColumns),
+        ImageGrid(
+          images: widget.images,
+          maxColumns: widget.maxColumns,
+          imageNumbers: widget.imageNumbers,
+          onTapImage: widget.onTapImage,
+        ),
         const SizedBox(height: 4),
         GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () => setState(() => _expanded = false),
+          onTap: () => _toggleExpanded(false),
           child: Padding(
-            padding: EdgeInsets.symmetric(vertical: 2),
+            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(Icons.unfold_less,
                     size: 13, color: AppColors.textSecondary),
-                SizedBox(width: 3),
+                const SizedBox(width: 3),
                 Text(
                   '收起',
                   style: TextStyle(

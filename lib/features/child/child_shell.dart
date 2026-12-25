@@ -31,6 +31,7 @@ class ChildShell extends StatefulWidget {
 
 class _ChildShellState extends State<ChildShell> {
   int _index = 0;
+  final List<bool> _visited = [true, false, false];
   DateTime? _calendarFocusDate;
   int _calendarFocusVersion = 0;
 
@@ -38,6 +39,7 @@ class _ChildShellState extends State<ChildShell> {
   int _lastHandledOpenSeq = 0;
   int _lastHandledForegroundSeq = 0;
   bool _openingPush = false;
+  int _pushEpoch = 0;
 
   static const _items = [
     NavItem(
@@ -133,7 +135,9 @@ class _ChildShellState extends State<ChildShell> {
     if (target.childId.isNotEmpty && target.childId != child.id) return;
 
     _openingPush = true;
+    final epoch = ++_pushEpoch;
     final messenger = ScaffoldMessenger.maybeOf(context);
+    var loadingBannerShown = false;
     try {
       // 先回到根壳层，避免孩子原本停在另一条详情页时叠出两层详情
       Navigator.of(context).popUntil((route) => route.isFirst);
@@ -145,6 +149,7 @@ class _ChildShellState extends State<ChildShell> {
           duration: Duration(seconds: 8),
         ),
       );
+      loadingBannerShown = true;
 
       // 冷启动时 AppState.init() 刚发起过一轮同步，先等它结束，
       // 拿到目标作业就不再重复跑一遍；后台点进则始终强制拉取，绕过 5 秒节流。
@@ -158,11 +163,12 @@ class _ChildShellState extends State<ChildShell> {
       } else {
         await state.syncNow();
       }
-      if (!mounted) return;
+      if (!mounted || epoch != _pushEpoch) return;
 
       final hw = await Repository.instance.homeworkById(target.homeworkId);
-      if (!mounted) return;
+      if (!mounted || epoch != _pushEpoch) return;
       messenger?.hideCurrentSnackBar();
+      loadingBannerShown = false;
 
       final dateStr =
           (hw != null && hw.date.isNotEmpty) ? hw.date : target.date;
@@ -181,28 +187,30 @@ class _ChildShellState extends State<ChildShell> {
       // 放开锁再进入详情页：用户在详情页停留期间如果又有新推送，仍可响应
       _openingPush = false;
       final isToday = hw.date == todayKey();
+      final preview = state.isParentPreview;
       await Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => HomeworkDetailPage(
             homework: hw,
-            onToggleDone: (done) => state.setHomeworkDone(hw, done),
-            trackTime: isToday,
+            onToggleDone: preview ? null : (done) => state.setHomeworkDone(hw, done),
+            trackTime: isToday && !preview,
           ),
         ),
       );
 
-      if (!mounted) return;
+      if (!mounted || preview) return;
       await StudyTimer.instance.idle;
-      final pendingSessions = await Repository.instance.pendingSessions();
+      final pendingSessions =
+          await Repository.instance.pendingSessions(childId: child.id);
       if (pendingSessions.isNotEmpty) {
-        unawaited(SyncService.instance.syncAll(
-          isParent: false,
-          childId: child.id,
-          pull: false,
-        ));
+        unawaited(state.syncNow(pull: false));
       }
+    } catch (_) {
+      if (loadingBannerShown) messenger?.hideCurrentSnackBar();
     } finally {
-      _openingPush = false;
+      if (epoch == _pushEpoch) {
+        _openingPush = false;
+      }
       if (mounted && _state?.pendingPushOpen != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) => _onStateChanged());
       }
@@ -221,6 +229,7 @@ class _ChildShellState extends State<ChildShell> {
       setState(() {
         _calendarFocusDate = parsed;
         _calendarFocusVersion++;
+        _visited[1] = true;
         _index = 1;
       });
     } catch (_) {
@@ -228,9 +237,18 @@ class _ChildShellState extends State<ChildShell> {
     }
   }
 
+  void _selectTab(int i) {
+    if (_index == i) return;
+    setState(() {
+      _visited[i] = true;
+      _index = i;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final child = AppStateScope.of(context).loggedChild;
+    final state = AppStateScope.of(context);
+    final child = state.loggedChild;
     if (child == null) {
       return const Scaffold(body: EmptyState(title: '登录状态失效，请重新进入'));
     }
@@ -239,8 +257,15 @@ class _ChildShellState extends State<ChildShell> {
       title: _titles[_index],
       items: _items,
       index: _index,
-      onChanged: (i) => setState(() => _index = i),
+      onChanged: _selectTab,
+      animateTabSwitch: false,
       actions: [
+        if (state.isParentPreview)
+          TextButton.icon(
+            onPressed: () => state.logoutChild(),
+            icon: const Icon(Icons.undo_rounded, size: 16),
+            label: const Text('退出预览'),
+          ),
         Padding(
           padding: const EdgeInsets.only(right: 16),
           child: ChildAvatar(child: child, size: 30),
@@ -248,44 +273,36 @@ class _ChildShellState extends State<ChildShell> {
       ],
       railLeading: Padding(
         padding: const EdgeInsets.symmetric(vertical: 18),
-        child: ChildAvatar(child: child, size: 34),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ChildAvatar(child: child, size: 34),
+            if (state.isParentPreview) ...[
+              const SizedBox(height: 8),
+              IconButton(
+                tooltip: '退出预览，返回家长端',
+                onPressed: () => state.logoutChild(),
+                icon: Icon(Icons.undo_rounded, size: 18, color: AppColors.primaryInk),
+              ),
+            ],
+          ],
+        ),
       ),
-      builder: (context, device) {
-        switch (_index) {
-          case 0:
-            return ChildTodayPage(device: device, child: child);
-          case 1:
-            return ChildCalendarPage(
-              device: device,
-              child: child,
-              focusDate: _calendarFocusDate,
-              focusVersion: _calendarFocusVersion,
-            );
-          default:
-            return ChildMePage(child: child);
-        }
-      },
-    );
-  }
-}
-
-/// 孩子端统一的刷新提示条。
-class SyncHint extends StatelessWidget {
-  const SyncHint({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      builder: (context, device) => IndexedStack(
+        index: _index,
         children: [
-          Icon(Icons.refresh, size: 13, color: AppColors.textTertiary),
-          SizedBox(width: 4),
-          Text(
-            '下拉刷新',
-            style: TextStyle(fontSize: 11, color: AppColors.textTertiary),
-          ),
+          _visited[0]
+              ? ChildTodayPage(device: device, child: child)
+              : const SizedBox.shrink(),
+          _visited[1]
+              ? ChildCalendarPage(
+                  device: device,
+                  child: child,
+                  focusDate: _calendarFocusDate,
+                  focusVersion: _calendarFocusVersion,
+                )
+              : const SizedBox.shrink(),
+          _visited[2] ? ChildMePage(child: child) : const SizedBox.shrink(),
         ],
       ),
     );

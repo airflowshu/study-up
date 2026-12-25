@@ -54,38 +54,20 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
   @override
   void initState() {
     super.initState();
-    // 先把本地库里的数据画出来，再在后台拉云端。
-    //
-    // 这里原来是直接 `_refresh()`，而 `_refresh()` 要等整个网络同步跑完
-    // 才去读本地库 —— 在「云端往返一秒多」的链路上，等于把「打开就能看到
-    // 今天的作业」变成白等好几秒，而数据其实早就存在手机里。
-    //
-    // 本机一条数据都没有时（新装设备）确实只能等网络，那种情况由
-    // `_refresh()` 完成后的第二次 `_load()` 补上，首屏 loading 圈照常显示。
+    // 先把本地库里的数据画出来，再在后台拉云端（统一走 AppState.syncNow 复用会话自愈与单信号刷新）。
     unawaited(_load());
-    // 打开就先拉一次云端：孩子端本机可能一条数据都没有。
-    // silent：首帧本来就是 loading 圈，不必再 setState 一次。
-    unawaited(_refresh(silent: true));
-
-    // 启动时 AppState 也会自动同步一次，那条链路走完时页面得跟着刷新，
-    // 否则刚拉下来的新作业要等用户手动下拉才出现。
-    SyncService.instance.addListener(_onSyncChanged);
-  }
-
-  /// 任何来源的同步（启动、切回前台、失败重试）完成后，重新读一次本地库。
-  ///
-  /// 只在 done 时读：syncing / failed 期间读库没有意义，反而让列表闪。
-  void _onSyncChanged() {
-    if (!mounted) return;
-    if (SyncService.instance.phase == SyncPhase.done) {
-      unawaited(_load());
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_refresh(silent: true));
+    });
   }
 
   @override
-  void dispose() {
-    SyncService.instance.removeListener(_onSyncChanged);
-    super.dispose();
+  void didUpdateWidget(covariant ChildTodayPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.child.id != widget.child.id) {
+      _loading = true;
+      unawaited(_load());
+    }
   }
 
   Future<void> _load() async {
@@ -121,11 +103,13 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
     // 连点只跑一次；下拉手势和按钮可能同时触发
     if (_refreshing) return;
 
-    // 启动时 AppState 已经发起过一次自动同步，而 SyncService 内部是串行队列：
-    // 这里再排一次不会并行提速，只会把完整流程再跑一遍（实测多花 1.7 秒）。
-    // 自动刷新时直接复用正在进行的那次，等它结束由 _onSyncChanged 负责刷新列表。
-    // 用户手动点「刷新」则照常排队，那是明确的重试意图。
+    // 静默初始化遇到启动同步在途时复用同一轮；
+    // 下拉刷新（!silent）遇到在途同步时等待其结束，避免下拉圈秒退。
     if (!feedback && SyncService.instance.phase == SyncPhase.syncing) {
+      if (silent) return;
+      await SyncService.instance.whenIdle();
+      if (!mounted) return;
+      await _load();
       return;
     }
 
@@ -134,8 +118,7 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
 
     var msg = '';
     try {
-      await SyncService.instance
-          .syncAll(isParent: false, childId: widget.child.id);
+      await AppStateScope.read(context).syncNow(forceRelogin: feedback);
       msg = SyncService.instance.message;
     } catch (_) {
       msg = '刷新失败，检查网络后重试';
@@ -159,30 +142,32 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
   /// 点卡片 → 整页详情。
   /// 打勾回调给列表，列表和详情页各存一份状态，退出时不会不一致。
   Future<void> _openDetail(Homework hw) async {
+    final state = AppStateScope.read(context);
+    final preview = state.isParentPreview;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => HomeworkDetailPage(
           homework: hw,
-          onToggleDone: (done) => _setDone(hw, done),
-          // 孩子端点进未完成的学科就开始计时，界面上不显示任何计时痕迹
-          trackTime: true,
+          onToggleDone: preview ? null : (done) => _setDone(hw, done),
+          // 仅真实孩子端计时，家长预览模式绝不记假学习时长
+          trackTime: !preview,
         ),
       ),
     );
     if (!mounted) return;
     // 详情页里可能打过勾或刷新过，回来对齐一下列表
     await _load();
+    if (preview) return;
     // 退出详情时那一段计时正在落库，必须等它写完再去查「有没有待上传」。
-    // 不等的话会查到空列表，这一段的时长就永远传不上去了。
     await StudyTimer.instance.idle;
     if (!await _hasPendingSessions()) return;
-    unawaited(SyncService.instance
-        .syncAll(isParent: false, childId: widget.child.id, pull: false));
+    if (!mounted) return;
+    unawaited(AppStateScope.read(context).syncNow(pull: false));
   }
 
   Future<bool> _hasPendingSessions() async {
     try {
-      return (await _repo.pendingSessions()).isNotEmpty;
+      return (await _repo.pendingSessions(childId: widget.child.id)).isNotEmpty;
     } catch (_) {
       return false;
     }
@@ -192,45 +177,61 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
   Future<void> _toggle(Homework hw) => _setDone(hw, !hw.isDone);
 
   Future<void> _setDone(Homework hw, bool next) async {
+    final state = AppStateScope.read(context);
+    if (state.isParentPreview) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('当前为预览模式，不会改动孩子的完成状态'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
     setState(() {
       final i = _items.indexWhere((e) => e.id == hw.id);
       if (i != -1) {
-        _items[i] = hw.copyWith(
+        _items[i] = _items[i].copyWith(
           isDone: next,
           doneAt: next ? DateTime.now().millisecondsSinceEpoch : null,
           clearDoneAt: !next,
         );
       }
     });
-    await _repo.setDone(hw.id, next);
-    // 后台把这两个字段回传，家长端下次同步就能看到已完成。
-    // pull: false —— 打勾只要上行，不必把全部作业再拉一遍。
-    unawaited(SyncService.instance
-        .syncAll(isParent: false, childId: hw.childId, pull: false));
+    await state.setHomeworkDone(hw, next);
   }
 
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return ListView.separated(
-        padding: const EdgeInsets.fromLTRB(
-          AppSpace.lg,
-          AppSpace.sm,
-          AppSpace.lg,
-          AppSpace.lg,
-        ),
-        itemCount: 3,
-        separatorBuilder: (_, __) => const SizedBox(height: AppSpace.md),
-        itemBuilder: (_, __) => Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(15, 12, 15, 12),
-          decoration: BoxDecoration(
-            color: AppColors.card,
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            border: Border.all(color: AppColors.border),
-            boxShadow: AppShadow.s1,
+      return SafeArea(
+        top: widget.device == DeviceType.expanded,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: ListView.separated(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpace.lg,
+                AppSpace.sm,
+                AppSpace.lg,
+                AppSpace.lg,
+              ),
+              itemCount: 3,
+              separatorBuilder: (_, __) => const SizedBox(height: AppSpace.md),
+              itemBuilder: (_, __) => Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(15, 12, 15, 12),
+                decoration: BoxDecoration(
+                  color: AppColors.card,
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                  border: Border.all(color: AppColors.border),
+                  boxShadow: AppShadow.s1,
+                ),
+                child: const CardSkeleton(),
+              ),
+            ),
           ),
-          child: const CardSkeleton(),
         ),
       );
     }
@@ -253,6 +254,7 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
               onRefresh: _refresh,
               child: _items.isEmpty
                   ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
                       children: [
                         Entrance(index: 0, child: _header()),
                         const SizedBox(height: 60),
@@ -270,6 +272,7 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
                     )
                   : ListView.separated(
                       key: const PageStorageKey('child_today'),
+                      physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(
                         AppSpace.lg,
                         0,
@@ -287,6 +290,7 @@ class _ChildTodayPageState extends State<ChildTodayPage> {
                         return Entrance(
                           index: i,
                           child: HomeworkCard(
+                            key: ValueKey(hw.id),
                             homework: hw,
                             onToggleDone: () => _toggle(hw),
                             onTap: () => _openDetail(hw),

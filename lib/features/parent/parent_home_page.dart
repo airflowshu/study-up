@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/breakpoints.dart';
@@ -36,37 +38,40 @@ class _ParentHomePageState extends State<ParentHomePage> {
   /// 当天各科累计秒数。**只有有记录的学科**才会出现在这里。
   Map<String, int> _duration = {};
 
-  /// 已经为「哪个孩子 + 哪一天」拉过计时记录，避免每次 _load 都打一次网络请求。
+  /// 已经为「哪个孩子 + 哪一天」成功拉过计时记录，避免每次 _load 都打一次网络请求。
   /// 必须带上孩子：多孩子家庭切人时是同一天，但数据是两个人的。
   String? _pulledDate;
 
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
+  int _lastStamp = -1;
+  String? _lastChildId;
+  int _loadSeq = 0;
 
-  int _lastStamp = 0;
-
-  /// 后台同步完成后 syncStamp 会变，这里跟着重新读一次本地库，
-  /// 从而看到孩子刚打的勾。
+  /// 后台同步完成后 syncStamp 或当前孩子会变，这里跟着重新读一次本地库。
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final stamp = AppStateScope.of(context).syncStamp;
-    if (stamp != _lastStamp) {
+    final state = AppStateScope.of(context);
+    final stamp = state.syncStamp;
+    final childId = state.activeChild?.id;
+    final first = _lastStamp == -1;
+    final changed = stamp != _lastStamp || childId != _lastChildId;
+    if (changed) {
+      final childChanged = !first && childId != _lastChildId;
       _lastStamp = stamp;
-      // 同步里不拉计时段（那是按需拉的），所以本地库里的时长还是旧的。
-      // 清掉「已拉过」的标记，让下面重新拉一次当天的记录，
-      // 否则家长看到的是孩子做作业之前的时长。
-      _pulledDate = null;
-      _load();
+      _lastChildId = childId;
+      if (!first) {
+        // 同步里不拉计时段，清掉标记让后台静默补拉一次当天的耗时
+        _pulledDate = null;
+      }
+      if (childChanged) _loading = true;
+      unawaited(_load());
     }
   }
 
   Future<void> _load() async {
     // 入口兜一层：任何路径（同步回调、返回后刷新）在页面已销毁时调用都要安静退出
     if (!mounted) return;
+    final seq = ++_loadSeq;
     final state = AppStateScope.read(context);
     final child = state.activeChild;
     if (child == null) {
@@ -80,30 +85,49 @@ class _ParentHomePageState extends State<ParentHomePage> {
     final key = dateKey(_date);
     final pullKey = '${child.id}|$key';
 
-    // 计时记录是孩子那台设备产生的，家长这台只在打开这一天时拉一次。
-    // 放在读本地之前：拉回来的会先合并进本地库，接着一次性读出来。
-    if (_pulledDate != pullKey) {
-      _pulledDate = pullKey;
-      try {
-        await SyncService.instance.pullSessions(
-          childId: child.id,
-          from: key,
-          to: key,
-        );
-      } catch (_) {
-        // 断网就看本地已有的记录，不阻塞列表
-      }
-      if (!mounted) return;
-    }
-
+    // 先读本地 SQLite 立即渲染列表与已有耗时，绝不让公网拉取耗时阻塞首页显示
     final rows = await _repo.homeworkByDate(child.id, key);
-    final duration = await _repo.subjectSecondsOnDate(child.id, key);
-    if (!mounted) return;
+    final localDuration = await _repo.subjectSecondsOnDate(child.id, key);
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _items = _sorted(rows);
-      _duration = duration;
+      _duration = localDuration;
       _loading = false;
     });
+
+    // 后台静默补拉该日云端计时段，仅拉取成功后才记入 _pulledDate（断网失败下次还会补拉）
+    if (_pulledDate != pullKey) {
+      unawaited(_pullDaySessionsInBg(child.id, key, pullKey, seq));
+    }
+  }
+
+  Future<void> _pullDaySessionsInBg(
+    String childId,
+    String key,
+    String pullKey,
+    int seq,
+  ) async {
+    try {
+      await SyncService.instance.pullSessions(
+        childId: childId,
+        from: key,
+        to: key,
+      );
+      _pulledDate = pullKey;
+      if (!mounted || seq != _loadSeq) return;
+      final freshDuration = await _repo.subjectSecondsOnDate(childId, key);
+      if (!mounted || seq != _loadSeq) return;
+      setState(() => _duration = freshDuration);
+    } catch (_) {
+      // 断网就看本地已有的记录，不阻塞列表
+    }
+  }
+
+  Future<void> _onRefresh() async {
+    _pulledDate = null;
+    await AppStateScope.read(context).syncNow();
+    if (!mounted) return;
+    await _load();
   }
 
   /// 学科按固定顺序排，同科按创建时间，孩子扫读时顺序稳定。
@@ -149,9 +173,9 @@ class _ParentHomePageState extends State<ParentHomePage> {
       MaterialPageRoute(
         builder: (_) => HomeworkDetailPage(
           homework: hw,
-          onEdit: () async {
-            await _openEdit(existing: hw);
-            return _repo.homeworkById(hw.id);
+          onEdit: (current) async {
+            await _openEdit(existing: current);
+            return _repo.homeworkById(current.id);
           },
         ),
       ),
@@ -199,6 +223,7 @@ class _ParentHomePageState extends State<ParentHomePage> {
                 onPickDate: _pickDate,
                 onSwitchChild: (id) async {
                   await state.selectChild(id);
+                  if (!mounted) return;
                   setState(() => _loading = true);
                   await _load();
                 },
@@ -269,39 +294,53 @@ class _ParentHomePageState extends State<ParentHomePage> {
       );
     }
     if (_items.isEmpty) {
-      // 空态不放按钮：底部常驻一个「布置新作业」，再来一个就是俩。
-      return EmptyState(
-        title: '${humanDate(_date)}还没有布置作业',
-        hint: '点下面的「布置新作业」，把老师发的作业录进来',
-        icon: Icons.assignment_outlined,
+      // 空态同样支持下拉刷新，便于家长随时检查同步结果
+      return RefreshIndicator(
+        onRefresh: _onRefresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.only(top: 40),
+          children: [
+            EmptyState(
+              title: '${humanDate(_date)}还没有布置作业',
+              hint: '点下面的「布置新作业」，把老师发的作业录进来',
+              icon: Icons.assignment_outlined,
+            ),
+          ],
+        ),
       );
     }
     // 列表自己一组：换日期、换孩子时会先走骨架屏（_loading），
     // 组被销毁重建，入场自然重播；而打完勾后的重排不动 _loading，
     // 组还在，不会一勾就让整屏重新淡入一遍。
-    return EntranceGroup(
-      child: ListView.separated(
-        key: PageStorageKey('parent_home_${dateKey(_date)}'),
-        padding: const EdgeInsets.fromLTRB(
-          AppSpace.lg,
-          AppSpace.sm,
-          AppSpace.lg,
-          AppSpace.lg,
+    return RefreshIndicator(
+      onRefresh: _onRefresh,
+      child: EntranceGroup(
+        child: ListView.separated(
+          key: PageStorageKey('parent_home_${dateKey(_date)}'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(
+            AppSpace.lg,
+            AppSpace.sm,
+            AppSpace.lg,
+            AppSpace.lg,
+          ),
+          itemCount: _items.length,
+          separatorBuilder: (_, __) => const SizedBox(height: AppSpace.md),
+          itemBuilder: (context, i) {
+            final hw = _items[i];
+            return Entrance(
+              index: i,
+              child: HomeworkCard(
+                key: ValueKey(hw.id),
+                homework: hw,
+                durationSeconds: _duration[hw.subject],
+                onTap: () => _openDetail(hw),
+                onEdit: () => _openEdit(existing: hw),
+              ),
+            );
+          },
         ),
-        itemCount: _items.length,
-        separatorBuilder: (_, __) => const SizedBox(height: AppSpace.md),
-        itemBuilder: (context, i) {
-          final hw = _items[i];
-          return Entrance(
-            index: i,
-            child: HomeworkCard(
-              homework: hw,
-              durationSeconds: _duration[hw.subject],
-              onTap: () => _openDetail(hw),
-              onEdit: () => _openEdit(existing: hw),
-            ),
-          );
-        },
       ),
     );
   }

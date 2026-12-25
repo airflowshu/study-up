@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/theme.dart';
 import '../../state/app_state.dart';
+import '../../widgets/common.dart';
 
 /// 孩子端登录：家庭码 + 姓名。
 ///
@@ -29,6 +30,7 @@ class _ChildLoginPageState extends State<ChildLoginPage> {
   }
 
   Future<void> _submit() async {
+    if (_busy) return;
     final name = _nameController.text.trim();
     if (name.isEmpty) {
       setState(() => _error = '先输入你的名字');
@@ -44,9 +46,15 @@ class _ChildLoginPageState extends State<ChildLoginPage> {
       _error = null;
     });
     final state = AppStateScope.read(context);
-    final result = await state.loginAsChild(name, familyCode: code);
+    late LoginResult result;
+    try {
+      result = await state.loginAsChild(name, familyCode: code);
+    } catch (_) {
+      result = LoginResult.notFound;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
     if (!mounted) return;
-    setState(() => _busy = false);
 
     switch (result) {
       case LoginResult.ok:
@@ -67,92 +75,95 @@ class _ChildLoginPageState extends State<ChildLoginPage> {
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const SizedBox(height: 20),
-              Text(
-                '你是谁',
-                style: TextStyle(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '输入名字和家庭码，就能看到今天的作业',
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.6,
-                  color: AppColors.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 36),
-              TextField(
-                controller: _nameController,
-                autofocus: true,
-                textInputAction: TextInputAction.next,
-                style: const TextStyle(fontSize: 18),
-                decoration: const InputDecoration(
-                  hintText: '例如：小宇',
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _codeController,
-                maxLength: 6,
-                textCapitalization: TextCapitalization.characters,
-                textInputAction: TextInputAction.done,
-                style: const TextStyle(fontSize: 18, letterSpacing: 3),
-                decoration: const InputDecoration(
-                  labelText: '家庭码',
-                  hintText: '6 位字符，问家长要',
-                  counterText: '',
-                ),
-                onSubmitted: (_) => _submit(),
-              ),
-              if (_error != null) ...[
-                const SizedBox(height: 14),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: AppColors.danger.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
+          child: ReadingWidth(
+            maxWidth: 520,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 20),
+                Text(
+                  '你是谁',
+                  style: TextStyle(
+                    fontSize: 30,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
                   ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(Icons.info_outline,
-                          size: 16, color: AppColors.danger),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _error!,
-                          style: TextStyle(
-                            fontSize: 12,
-                            height: 1.5,
-                            color: AppColors.danger,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '输入名字和家庭码，就能看到今天的作业',
+                  style: TextStyle(
+                    fontSize: 14,
+                    height: 1.6,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 36),
+                TextField(
+                  controller: _nameController,
+                  autofocus: true,
+                  textInputAction: TextInputAction.next,
+                  style: const TextStyle(fontSize: 18),
+                  decoration: const InputDecoration(
+                    hintText: '例如：小宇',
+                  ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _codeController,
+                  maxLength: 6,
+                  textCapitalization: TextCapitalization.characters,
+                  textInputAction: TextInputAction.done,
+                  style: const TextStyle(fontSize: 18, letterSpacing: 3),
+                  decoration: const InputDecoration(
+                    labelText: '家庭码',
+                    hintText: '6 位字符，问家长要',
+                    counterText: '',
+                  ),
+                  onSubmitted: (_) => _submit(),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppColors.danger.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(Icons.info_outline,
+                            size: 16, color: AppColors.danger),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _error!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.5,
+                              color: AppColors.danger,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
+                ],
+                const SizedBox(height: 24),
+                FilledButton(
+                  onPressed: _busy ? null : _submit,
+                  child: _busy
+                      ? SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: AppColors.onAccent),
+                        )
+                      : const Text('进入'),
                 ),
               ],
-              const SizedBox(height: 24),
-              FilledButton(
-                onPressed: _busy ? null : _submit,
-                child: _busy
-                    ? SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: AppColors.onAccent),
-                      )
-                    : const Text('进入'),
-              ),
-            ],
+            ),
           ),
         ),
       ),

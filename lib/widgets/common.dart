@@ -27,8 +27,9 @@ class ChildAvatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = AppColors
-        .childPalette[child.colorIndex % AppColors.childPalette.length];
+    // 订阅 Theme 确保切换深浅外观时即使是 const 构造也会刷新动态色
+    Theme.of(context);
+    final color = AppColors.childColor(child.colorIndex);
     final initial = childInitial(child.name);
     return Container(
       width: size,
@@ -272,6 +273,7 @@ class SectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(AppSpace.md + 2),
@@ -348,6 +350,7 @@ class PrimaryAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final bg = color ?? AppColors.primary;
     final child = busy
         ? SizedBox(
@@ -424,6 +427,7 @@ class ProgressRing extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final ratio = total == 0 ? 0.0 : (done / total).clamp(0.0, 1.0);
     final complete = total > 0 && done == total;
 
@@ -481,6 +485,7 @@ class Skeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     return Container(
       width: width,
       height: height,
@@ -533,6 +538,7 @@ class EmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(AppSpace.xxl),
@@ -621,6 +627,7 @@ class StatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    Theme.of(context);
     final color = this.color ?? AppColors.warning;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),

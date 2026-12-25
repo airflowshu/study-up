@@ -7,7 +7,6 @@ import '../../core/breakpoints.dart';
 import '../../core/motion.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
-import '../../data/cloud/sync_service.dart';
 import '../../data/repository.dart';
 import '../../models/models.dart';
 import '../../state/app_state.dart';
@@ -37,13 +36,24 @@ class ChildCalendarPage extends StatefulWidget {
 }
 
 class _ChildCalendarPageState extends State<ChildCalendarPage> {
+  static final DateTime _firstDay = DateTime(2020);
+
   final _repo = Repository.instance;
-  late DateTime _focused = widget.focusDate ?? DateTime.now();
-  late DateTime _selected = widget.focusDate ?? DateTime.now();
+  late DateTime _focused = _clampDate(widget.focusDate ?? DateTime.now());
+  late DateTime _selected = _clampDate(widget.focusDate ?? DateTime.now());
   Set<String> _marked = {};
   List<Homework> _dayItems = [];
   bool _loading = true;
   int _lastSyncStamp = -1;
+
+  static DateTime get _lastDay => DateTime.now().add(const Duration(days: 365));
+
+  static DateTime _clampDate(DateTime d) {
+    final last = _lastDay;
+    if (d.isBefore(_firstDay)) return _firstDay;
+    if (d.isAfter(last)) return last;
+    return d;
+  }
 
   @override
   void didChangeDependencies() {
@@ -59,73 +69,67 @@ class _ChildCalendarPageState extends State<ChildCalendarPage> {
   @override
   void initState() {
     super.initState();
-    _loadMarks(_focused.year, _focused.month);
-    _loadDay(_selected);
-    // 推送或回到前台触发的同步完成后，日历圆点与当日列表都要跟着刷新
-    SyncService.instance.addListener(_onSyncChanged);
+    unawaited(_loadMarks(_focused.year, _focused.month));
+    unawaited(_loadDay(_selected));
   }
 
   @override
   void didUpdateWidget(covariant ChildCalendarPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.child.id != widget.child.id) {
+      unawaited(_loadMarks(_focused.year, _focused.month));
+      unawaited(_loadDay(_selected));
+    }
     if (widget.focusVersion != oldWidget.focusVersion &&
         widget.focusDate != null) {
-      final target = widget.focusDate!;
+      final target = _clampDate(widget.focusDate!);
       setState(() {
         _focused = target;
         _selected = target;
       });
-      _loadMarks(target.year, target.month);
-      _loadDay(target);
+      unawaited(_loadMarks(target.year, target.month));
+      unawaited(_loadDay(target));
     }
-  }
-
-  void _onSyncChanged() {
-    if (!mounted) return;
-    if (SyncService.instance.phase == SyncPhase.done) {
-      unawaited(_loadMarks(_focused.year, _focused.month));
-      unawaited(_loadDay(_selected));
-    }
-  }
-
-  @override
-  void dispose() {
-    SyncService.instance.removeListener(_onSyncChanged);
-    super.dispose();
   }
 
   Future<void> _loadMarks(int year, int month) async {
     final set = await _repo.datesWithHomework(widget.child.id, year, month);
     if (!mounted) return;
+    if (_focused.year != year || _focused.month != month) return;
     setState(() => _marked = set);
   }
 
   Future<void> _loadDay(DateTime day) async {
-    final rows = await _repo.homeworkByDate(widget.child.id, dateKey(day));
-    if (!mounted) return;
+    final key = dateKey(day);
+    final rows = await _repo.homeworkByDate(widget.child.id, key);
+    if (!mounted || dateKey(_selected) != key) return;
     setState(() {
       _dayItems = rows;
       _loading = false;
     });
   }
 
+  Future<void> _onRefresh() async {
+    await AppStateScope.read(context).syncNow();
+    if (!mounted) return;
+    await Future.wait([
+      _loadMarks(_focused.year, _focused.month),
+      _loadDay(_selected),
+    ]);
+  }
+
   /// 点卡片 → 整页详情。
-  ///
-  /// 卡片正文固定三行摘要（列表本来也放不下长作业），之前这里没接 onTap，
-  /// 点上去毫无反应，家长写了大段文字孩子根本看不全。详情页按图文混排铺开，
-  /// 图片还能点开全屏。
   ///
   /// 不传 trackTime：日历是**回看**场景，翻前几天的作业不该产生学习时长，
   /// 否则家长统计里会凭空多出几分钟。计时只在「今日」页做。
   Future<void> _openDetail(Homework hw) async {
-    // 记下当前选中的日期：详情页停留期间 _selected 理论上不会变，
-    // 但返回后要按「当初点的是哪天」刷新，别读成一个可能已经变了的字段。
     final day = _selected;
+    final preview = AppStateScope.read(context).isParentPreview;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => HomeworkDetailPage(
           homework: hw,
-          onToggleDone: (done) => _setDone(hw, done),
+          onToggleDone: preview ? null : (done) => _setDone(hw, done),
           trackTime: false,
         ),
       ),
@@ -135,24 +139,20 @@ class _ChildCalendarPageState extends State<ChildCalendarPage> {
   }
 
   /// 在详情页里补打勾/撤销。
-  ///
-  /// 卡片上的圆圈在日历页不显示（那是今日页的动作），但详情页底部有
-  /// 「我做好了」。孩子翻到前几天发现漏打了，不用退回今日页去改。
   Future<void> _setDone(Homework hw, bool next) async {
+    final state = AppStateScope.read(context);
+    if (state.isParentPreview) return;
     setState(() {
       final i = _dayItems.indexWhere((e) => e.id == hw.id);
       if (i != -1) {
-        _dayItems[i] = hw.copyWith(
+        _dayItems[i] = _dayItems[i].copyWith(
           isDone: next,
           doneAt: next ? DateTime.now().millisecondsSinceEpoch : null,
           clearDoneAt: !next,
         );
       }
     });
-    await _repo.setDone(hw.id, next);
-    // 只上行这两个字段，不拉全量
-    unawaited(SyncService.instance
-        .syncAll(isParent: false, childId: hw.childId, pull: false));
+    await state.setHomeworkDone(hw, next);
   }
 
   Widget _calendarCard() {
@@ -166,8 +166,8 @@ class _ChildCalendarPageState extends State<ChildCalendarPage> {
       ),
       child: TableCalendar(
         locale: 'zh_CN',
-        firstDay: DateTime(2020),
-        lastDay: DateTime.now().add(const Duration(days: 365)),
+        firstDay: _firstDay,
+        lastDay: _lastDay,
         focusedDay: _focused,
         currentDay: DateTime.now(),
         rowHeight: 44,
@@ -280,31 +280,43 @@ class _ChildCalendarPageState extends State<ChildCalendarPage> {
           ),
         ),
         Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : _dayItems.isEmpty
-                  ? const EmptyState(
-                      title: '这天没有作业',
-                      hint: '有作业的日子日历上会有小圆点',
-                      icon: Icons.event_available_outlined,
-                    )
-                  // key 挂日期：换一天才重播入场。
-                  // 在这一天里补个勾只改 _dayItems，key 不变，不会整屏闪一次。
-                  : EntranceGroup(
-                      key: ValueKey(dateKey(_selected)),
-                      child: ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                        itemCount: _dayItems.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 10),
-                        itemBuilder: (context, i) => Entrance(
-                          index: i,
-                          child: HomeworkCard(
-                            homework: _dayItems[i],
-                            onTap: () => _openDetail(_dayItems[i]),
+          child: RefreshIndicator(
+            onRefresh: _onRefresh,
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _dayItems.isEmpty
+                    ? ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        children: const [
+                          SizedBox(height: 36),
+                          EmptyState(
+                            title: '这天没有作业',
+                            hint: '有作业的日子日历上会有小圆点',
+                            icon: Icons.event_available_outlined,
+                          ),
+                        ],
+                      )
+                    // key 挂日期：换一天才重播入场。
+                    // 在这一天里补个勾只改 _dayItems，key 不变，不会整屏闪一次。
+                    : EntranceGroup(
+                        key: ValueKey(dateKey(_selected)),
+                        child: ListView.separated(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                          itemCount: _dayItems.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 10),
+                          itemBuilder: (context, i) => Entrance(
+                            index: i,
+                            child: HomeworkCard(
+                              key: ValueKey(_dayItems[i].id),
+                              homework: _dayItems[i],
+                              onTap: () => _openDetail(_dayItems[i]),
+                            ),
                           ),
                         ),
                       ),
-                    ),
+          ),
         ),
       ],
     );
@@ -312,13 +324,17 @@ class _ChildCalendarPageState extends State<ChildCalendarPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.device == DeviceType.expanded) {
+    final size = MediaQuery.sizeOf(context);
+    final sideBySide = widget.device == DeviceType.expanded ||
+        (size.width > size.height && size.width >= 600);
+    if (sideBySide) {
       return SafeArea(
+        top: widget.device == DeviceType.expanded,
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             SizedBox(
-              width: 420,
+              width: widget.device == DeviceType.expanded ? 420 : 340,
               child: SingleChildScrollView(child: _calendarCard()),
             ),
             const VerticalDivider(width: 1),

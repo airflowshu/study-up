@@ -86,19 +86,50 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   /// 「共 N 张 · 大小」那行字。
   ///
+  /// 体积异步计算后缓存，避免每次 build / 输入时在 UI 线程同步 stat 磁盘。
   /// 云端图没有本地文件，算不出大小，所以只在有本地原图时才显示体积；
   /// 全是云端图就只报张数，免得显示成误导人的「0 B」。
+  int _cachedImageBytes = 0;
+  int _imageSizeSeq = 0;
+
   String get _imageStat {
     if (_images.isEmpty) return '不限张数';
-    final bytes = _images.fold<int>(
-      0,
-      (s, e) => s + (e.isEmpty ? 0 : fileSizeOf(e)),
-    );
-    if (bytes <= 0) return '共 ${_images.length} 张';
-    return '共 ${_images.length} 张 · ${formatBytes(bytes)}';
+    if (_cachedImageBytes <= 0) return '共 ${_images.length} 张';
+    return '共 ${_images.length} 张 · ${formatBytes(_cachedImageBytes)}';
   }
+
+  Future<void> _recomputeImageBytes() async {
+    final seq = ++_imageSizeSeq;
+    final paths = List<String>.from(_images);
+    var total = 0;
+    for (final path in paths) {
+      if (path.isEmpty) continue;
+      try {
+        final f = File(path);
+        if (await f.exists()) total += await f.length();
+      } catch (_) {}
+    }
+    if (!mounted || seq != _imageSizeSeq) return;
+    if (_cachedImageBytes != total) {
+      setState(() => _cachedImageBytes = total);
+    }
+  }
+
   bool _busy = false;
+  String? _busyHint;
   bool _useCustomSubject = false;
+
+  /// 初始表单快照：用于判断草稿是否被改动（返回拦截）与清理本次会话新拷贝的孤儿文件。
+  late final String _initSubject;
+  late final String _initDateKey;
+  late final String _initContent;
+  late final List<String> _initImages;
+  late final List<String> _initImageKeys;
+  late final List<Attachment> _initAttachments;
+  bool _wasDirty = false;
+  bool _saved = false;
+  bool _confirmingDiscard = false;
+  final Set<String> _ownedTempFiles = {};
 
   /// 剪贴板探查结果与导入状态。
   /// 家长从微信/相册「复制」过来的图往往是一串 content://，Flutter 的剪贴板
@@ -152,8 +183,105 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     _useCustomSubject = !_subjectOptions.contains(_subject);
     if (_useCustomSubject) _customSubjectController.text = _subject;
 
+    _initSubject = _useCustomSubject
+        ? _customSubjectController.text.trim()
+        : _subject;
+    _initDateKey = dateKey(_date);
+    _initContent = _contentController.text;
+    _initImages = List<String>.from(_images);
+    _initImageKeys = List<String>.from(_imageKeys);
+    _initAttachments = List<Attachment>.from(_attachments);
+    _customSubjectController.addListener(_syncDirtyFlag);
+    if (_images.isNotEmpty) {
+      unawaited(_recomputeImageBytes());
+    }
+
     // 首帧之后再探剪贴板：进页面就能看到「剪贴板里有 3 张图片」的提示
     WidgetsBinding.instance.addPostFrameCallback((_) => _probeClipboard());
+  }
+
+  bool get _isDirty {
+    final curSubject = _useCustomSubject
+        ? _customSubjectController.text.trim()
+        : _subject;
+    if (curSubject != _initSubject) return true;
+    if (dateKey(_date) != _initDateKey) return true;
+    if (_contentController.text != _initContent) return true;
+    final curRemind = _remindEnabled && _remindAt != null
+        ? _minuteFloor(_remindAt!).millisecondsSinceEpoch
+        : null;
+    if (curRemind != _initialRemindAtMs) return true;
+    if (_images.length != _initImages.length) return true;
+    for (var i = 0; i < _images.length; i++) {
+      if (_images[i] != _initImages[i]) return true;
+    }
+    if (_imageKeys.length != _initImageKeys.length) return true;
+    for (var i = 0; i < _imageKeys.length; i++) {
+      if (_imageKeys[i] != _initImageKeys[i]) return true;
+    }
+    if (_attachments.length != _initAttachments.length) return true;
+    for (var i = 0; i < _attachments.length; i++) {
+      if (_attachments[i].id != _initAttachments[i].id) return true;
+    }
+    return false;
+  }
+
+  void _syncDirtyFlag() {
+    final dirty = _isDirty;
+    if (dirty != _wasDirty && mounted) {
+      setState(() => _wasDirty = dirty);
+    }
+  }
+
+  Future<void> _deleteTempFile(String path) async {
+    if (path.isEmpty) return;
+    try {
+      final f = File(path);
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
+
+  void _cleanupOwnedTempFiles() {
+    if (_ownedTempFiles.isEmpty) return;
+    final paths = List<String>.from(_ownedTempFiles);
+    _ownedTempFiles.clear();
+    for (final path in paths) {
+      unawaited(_deleteTempFile(path));
+    }
+  }
+
+  Future<void> _handleBack() async {
+    if (_busy || _confirmingDiscard) return;
+    if (!_isDirty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _confirmingDiscard = true;
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('放弃未保存的修改？'),
+        content: Text(_isEdit ? '本次对作业的改动不会保存。' : '当前填写的内容和图片不会保存。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('继续编辑'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.danger,
+              minimumSize: const Size(88, 40),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('放弃'),
+          ),
+        ],
+      ),
+    );
+    _confirmingDiscard = false;
+    if (discard != true || !mounted) return;
+    _cleanupOwnedTempFiles();
+    Navigator.of(context).pop();
   }
 
   @override
@@ -166,8 +294,10 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pasteDebounce?.cancel();
+    _customSubjectController.removeListener(_syncDirtyFlag);
     _contentController.dispose();
     _customSubjectController.dispose();
+    if (!_saved) _cleanupOwnedTempFiles();
     super.dispose();
   }
 
@@ -285,23 +415,36 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       return;
     }
 
+    // 剪贴板图片落在系统缓存目录（3 天后可能被清），必须拷贝进私有持久化目录
+    final persisted = await _persistLocalImages(added);
+    if (!mounted) return;
+    if (persisted.isEmpty) {
+      setState(() {
+        _clipImportedFp = p.fingerprint;
+        _clipBusy = false;
+      });
+      if (!auto) _toast('保存剪贴板图片失败，请重试');
+      return;
+    }
+
     final firstIndex = _images.length + 1;
     setState(() {
       _clipImportedFp = p.fingerprint;
       _clipBusy = false;
-      _images.addAll(added);
-      _imageKeys.addAll(List<String>.filled(added.length, ''));
+      _images.addAll(persisted);
+      _imageKeys.addAll(List<String>.filled(persisted.length, ''));
     });
+    unawaited(_recomputeImageBytes());
 
     final atOrigin = _insertImageMarkers(
       firstIndex: firstIndex,
-      count: added.length,
+      count: persisted.length,
       payload: p,
       pastedText: pastedText,
     );
     _toast(atOrigin
-        ? '已粘贴 ${added.length} 张图片，落在原文位置'
-        : '已粘贴 ${added.length} 张图片，位置见正文里的 [图N]，可随意挪动');
+        ? '已粘贴 ${persisted.length} 张图片，落在原文位置'
+        : '已粘贴 ${persisted.length} 张图片，位置见正文里的 [图N]，可随意挪动');
   }
 
   /// 把新加的 [count] 张图的位置标记写进正文，返回是否落在了原文位置上。
@@ -399,13 +542,17 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     _lastText = text;
     _pasteStart = null;
     _pasteEnd = null;
-    setState(() {});
+    _syncDirtyFlag();
     return filled > 0;
   }
 
   /// 删掉一张图，同时删掉它在正文里的位置标记，后面的序号整体往前挪。
   void _removeImage(int index0) {
     if (index0 < 0 || index0 >= _images.length) return;
+    final removedPath = _images[index0];
+    if (_ownedTempFiles.remove(removedPath)) {
+      unawaited(_deleteTempFile(removedPath));
+    }
     setState(() {
       _images.removeAt(index0);
       if (index0 < _imageKeys.length) _imageKeys.removeAt(index0);
@@ -418,13 +565,15 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
         ),
       );
       _lastText = t;
+      if (_images.isEmpty) _cachedImageBytes = 0;
     });
+    if (_images.isNotEmpty) unawaited(_recomputeImageBytes());
   }
 
   void _onContentChanged(String v) {
     final prev = _lastText;
     _lastText = v;
-    setState(() {});
+    _syncDirtyFlag();
 
     // 记下这次新插进来的文字在哪儿：图片位置要按它换算成绝对下标
     final range = _insertedRange(prev, v);
@@ -499,6 +648,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       _busy = false;
     });
     if (saved.isNotEmpty) {
+      unawaited(_recomputeImageBytes());
       // 插在光标所在处：光标在段中间就插在段中间，不是一律堆到末尾
       _insertImageMarkers(firstIndex: firstIndex, count: saved.length);
     }
@@ -506,22 +656,32 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   /// 把选中的图片复制进 App 私有目录。
   /// 系统相册给的往往是缓存路径，随时可能被清理，必须落地。
-  Future<List<String>> _persistImages(List<XFile> files) async {
+  Future<List<String>> _persistImages(List<XFile> files) =>
+      _persistLocalImages([for (final f in files) f.path]);
+
+  Future<List<String>> _persistLocalImages(List<String> paths) async {
     final dir = await getApplicationDocumentsDirectory();
     final imgDir = Directory(p.join(dir.path, 'homework_images'));
-    if (!imgDir.existsSync()) imgDir.createSync(recursive: true);
+    if (!await imgDir.exists()) await imgDir.create(recursive: true);
     final out = <String>[];
-    for (final f in files) {
+    for (final srcPath in paths) {
       try {
-        final name =
-            '${const Uuid().v4()}${p.extension(f.path).isEmpty ? '.jpg' : p.extension(f.path)}';
+        final ext = p.extension(srcPath);
+        final name = '${const Uuid().v4()}${ext.isEmpty ? '.jpg' : ext}';
         final target = p.join(imgDir.path, name);
-        await File(f.path).copy(target);
+        await File(srcPath).copy(target);
         out.add(target);
       } catch (_) {
         // 单张失败不影响其余图片
       }
     }
+    if (!mounted) {
+      for (final path in out) {
+        unawaited(_deleteTempFile(path));
+      }
+      return const [];
+    }
+    _ownedTempFiles.addAll(out);
     return out;
   }
 
@@ -558,7 +718,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   /// 添加视频：支持相册选视频、现场录制、或从文件管理器选 MP4/MOV/WebM。
   Future<void> _addVideo() async {
-    final wide = MediaQuery.sizeOf(context).width >= 600;
+    final wide = MediaQuery.sizeOf(context).width >= Breakpoints.expandedMin;
     final choice = wide
         ? await _askVideoSourceDialog()
         : await _askVideoSourceSheet();
@@ -580,13 +740,19 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     }
     if (picked == null || !mounted) return;
 
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _busyHint = '正在处理视频…';
+    });
     try {
       final src = File(picked.path);
       final size = await src.length();
       if (size > _maxVideoBytes) {
         if (mounted) {
-          setState(() => _busy = false);
+          setState(() {
+            _busy = false;
+            _busyHint = null;
+          });
           _toast('视频超过 100 MB，请裁剪或压缩后再上传');
         }
         return;
@@ -603,11 +769,15 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
       final dir = await getApplicationDocumentsDirectory();
       final fileDir = Directory(p.join(dir.path, 'homework_files'));
-      if (!fileDir.existsSync()) fileDir.createSync(recursive: true);
+      if (!await fileDir.exists()) await fileDir.create(recursive: true);
       final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
       await src.copy(target);
 
-      if (!mounted) return;
+      if (!mounted) {
+        unawaited(_deleteTempFile(target));
+        return;
+      }
+      _ownedTempFiles.add(target);
       setState(() {
         _attachments.add(Attachment(
           kind: 'file',
@@ -618,10 +788,14 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
           mime: _mimeForExt(ext),
         ));
         _busy = false;
+        _busyHint = null;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _busy = false);
+      setState(() {
+        _busy = false;
+        _busyHint = null;
+      });
       _toast('读取视频失败：$e');
     }
   }
@@ -640,50 +814,65 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     }
     if (res == null || res.files.isEmpty || !mounted) return;
 
-    setState(() => _busy = true);
-    final dir = await getApplicationDocumentsDirectory();
-    final fileDir = Directory(p.join(dir.path, 'homework_files'));
-    if (!fileDir.existsSync()) fileDir.createSync(recursive: true);
-
+    setState(() {
+      _busy = true;
+      _busyHint = '正在处理视频…';
+    });
     final added = <Attachment>[];
     var skipped = 0;
-    for (final f in res.files) {
-      if (f.size > _maxVideoBytes) {
-        skipped++;
-        continue;
-      }
-      try {
-        var ext = p.extension(f.name).toLowerCase();
-        if (ext.isEmpty || _mimeForExt(ext) == 'application/octet-stream') {
-          ext = '.mp4';
-        }
-        final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
-        if (f.path != null) {
-          await File(f.path!).copy(target);
-        } else if (f.bytes != null) {
-          await File(target).writeAsBytes(f.bytes!, flush: true);
-        } else {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final fileDir = Directory(p.join(dir.path, 'homework_files'));
+      if (!await fileDir.exists()) await fileDir.create(recursive: true);
+
+      for (final f in res.files) {
+        if (f.size > _maxVideoBytes) {
           skipped++;
           continue;
         }
-        added.add(Attachment(
-          kind: 'file',
-          id: const Uuid().v4().replaceAll('-', ''),
-          localPath: target,
-          name: f.name,
-          size: f.size,
-          mime: _mimeForExt(ext),
-        ));
-      } catch (_) {
-        skipped++;
+        try {
+          var ext = p.extension(f.name).toLowerCase();
+          if (ext.isEmpty || _mimeForExt(ext) == 'application/octet-stream') {
+            ext = '.mp4';
+          }
+          final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+          if (f.path != null) {
+            await File(f.path!).copy(target);
+          } else if (f.bytes != null) {
+            await File(target).writeAsBytes(f.bytes!, flush: true);
+          } else {
+            skipped++;
+            continue;
+          }
+          added.add(Attachment(
+            kind: 'file',
+            id: const Uuid().v4().replaceAll('-', ''),
+            localPath: target,
+            name: f.name,
+            size: f.size,
+            mime: _mimeForExt(ext),
+          ));
+        } catch (_) {
+          skipped++;
+        }
+      }
+    } finally {
+      if (!mounted) {
+        for (final a in added) {
+          unawaited(_deleteTempFile(a.localPath));
+        }
+      } else {
+        for (final a in added) {
+          if (a.localPath.isNotEmpty) _ownedTempFiles.add(a.localPath);
+        }
+        setState(() {
+          _attachments.addAll(added);
+          _busy = false;
+          _busyHint = null;
+        });
       }
     }
-
     if (!mounted) return;
-    setState(() {
-      _attachments.addAll(added);
-      _busy = false;
-    });
     if (skipped > 0) {
       _toast('有 $skipped 个视频没加上：超过 100 MB 或读取失败');
     }
@@ -762,50 +951,65 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       _toast('打不开文件选择器：$e');
       return;
     }
-    if (res == null || res.files.isEmpty) return;
+    if (res == null || res.files.isEmpty || !mounted) return;
 
-    setState(() => _busy = true);
-    final dir = await getApplicationDocumentsDirectory();
-    final fileDir = Directory(p.join(dir.path, 'homework_files'));
-    if (!fileDir.existsSync()) fileDir.createSync(recursive: true);
-
+    setState(() {
+      _busy = true;
+      _busyHint = '正在读取文件…';
+    });
     final added = <Attachment>[];
     var skipped = 0;
-    for (final f in res.files) {
-      if (f.size > _maxAttachmentBytes) {
-        skipped++;
-        continue;
-      }
-      try {
-        final ext = p.extension(f.name).toLowerCase();
-        final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
-        if (f.path != null) {
-          await File(f.path!).copy(target);
-        } else if (f.bytes != null) {
-          // 少数 ROM 只给字节流，没有可用路径
-          await File(target).writeAsBytes(f.bytes!, flush: true);
-        } else {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final fileDir = Directory(p.join(dir.path, 'homework_files'));
+      if (!await fileDir.exists()) await fileDir.create(recursive: true);
+
+      for (final f in res.files) {
+        if (f.size > _maxAttachmentBytes) {
           skipped++;
           continue;
         }
-        added.add(Attachment(
-          kind: 'file',
-          id: const Uuid().v4().replaceAll('-', ''),
-          localPath: target,
-          name: f.name,
-          size: f.size,
-          mime: _mimeForExt(ext),
-        ));
-      } catch (_) {
-        skipped++;
+        try {
+          final ext = p.extension(f.name).toLowerCase();
+          final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+          if (f.path != null) {
+            await File(f.path!).copy(target);
+          } else if (f.bytes != null) {
+            // 少数 ROM 只给字节流，没有可用路径
+            await File(target).writeAsBytes(f.bytes!, flush: true);
+          } else {
+            skipped++;
+            continue;
+          }
+          added.add(Attachment(
+            kind: 'file',
+            id: const Uuid().v4().replaceAll('-', ''),
+            localPath: target,
+            name: f.name,
+            size: f.size,
+            mime: _mimeForExt(ext),
+          ));
+        } catch (_) {
+          skipped++;
+        }
+      }
+    } finally {
+      if (!mounted) {
+        for (final a in added) {
+          unawaited(_deleteTempFile(a.localPath));
+        }
+      } else {
+        for (final a in added) {
+          if (a.localPath.isNotEmpty) _ownedTempFiles.add(a.localPath);
+        }
+        setState(() {
+          _attachments.addAll(added);
+          _busy = false;
+          _busyHint = null;
+        });
       }
     }
-
     if (!mounted) return;
-    setState(() {
-      _attachments.addAll(added);
-      _busy = false;
-    });
     if (skipped > 0) {
       _toast('有 $skipped 个文件没加上：超过 20 MB 或读取失败');
     }
@@ -813,12 +1017,12 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   /// 加一张链接卡片：粘贴 URL → 抓标题/描述/缩略图 → 抓不到就只用 URL。
   Future<void> _addLink() async {
-    final ctrl = TextEditingController();
+    var initial = '';
     // 剪贴板里有链接就预填，省一次粘贴
     try {
       final clip = await Clipboard.getData(Clipboard.kTextPlain);
       final guess = extractUrl(clip?.text ?? '');
-      if (guess != null) ctrl.text = guess;
+      if (guess != null) initial = guess;
     } catch (_) {
       // 读不到剪贴板不影响手动输入
     }
@@ -826,36 +1030,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
     final url = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加链接'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            TextField(
-              controller: ctrl,
-              autofocus: true,
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                hintText: 'https://…',
-                helperText: '会尝试抓取网页标题和缩略图，抓不到就显示链接本身',
-                helperMaxLines: 2,
-              ),
-              onSubmitted: (v) => Navigator.pop(ctx, v),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('添加'),
-          ),
-        ],
-      ),
+      builder: (_) => _AddLinkDialog(initialUrl: initial),
     );
     if (url == null || !mounted) return;
 
@@ -869,8 +1044,21 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       return;
     }
 
-    setState(() => _busy = true);
-    final preview = await fetchLinkPreview(target);
+    setState(() {
+      _busy = true;
+      _busyHint = '正在抓取链接信息…';
+    });
+    LinkPreview? preview;
+    try {
+      preview = await fetchLinkPreview(target);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyHint = null;
+        });
+      }
+    }
     if (!mounted) return;
     setState(() {
       _attachments.add(Attachment(
@@ -882,7 +1070,6 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
         site: preview?.site ?? '',
         image: preview?.image ?? '',
       ));
-      _busy = false;
     });
     if (preview == null || preview.isEmpty) {
       _toast('没抓到网页信息，卡片会显示链接地址');
@@ -891,6 +1078,11 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
 
   void _removeAttachment(int index) {
     if (index < 0 || index >= _attachments.length) return;
+    final removed = _attachments[index];
+    if (removed.localPath.isNotEmpty &&
+        _ownedTempFiles.remove(removed.localPath)) {
+      unawaited(_deleteTempFile(removed.localPath));
+    }
     setState(() => _attachments.removeAt(index));
   }
 
@@ -970,6 +1162,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   }
 
   Future<void> _save() async {
+    if (_busy) return;
     // 存之前整理一遍：写坏的标记清掉、没位置的图补到末尾，保证「图在就一定有位置」。
     // 家长手抖把 [图2] 删掉半个字符也不会丢图。
     final content = normalizeBody(_contentController.text, _images.length);
@@ -1033,6 +1226,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             familyId: existing.familyId.isNotEmpty
                 ? existing.familyId
                 : (AppStateScope.read(context).family?.id ?? ''),
+            date: dateKey(_date),
             subject: subject,
             content: content,
             images: _images,
@@ -1045,7 +1239,16 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             pendingSync: true,
           );
 
-    await _repo.upsertHomework(hw);
+    try {
+      await _repo.upsertHomework(hw);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _toast('保存失败：$e');
+      return;
+    }
+    _saved = true;
+    _ownedTempFiles.clear();
     if (!mounted) return;
     // 本地先落地（离线也能用），云端后台补传
     unawaited(AppStateScope.read(context).syncNow());
@@ -1053,6 +1256,7 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   }
 
   Future<void> _delete() async {
+    if (_busy) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1075,7 +1279,15 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       ),
     );
     if (ok != true || !mounted) return;
-    await _repo.softDeleteHomework(widget.existing!.id);
+    setState(() => _busy = true);
+    try {
+      await _repo.softDeleteHomework(widget.existing!.id);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _toast('删除失败：$e');
+      return;
+    }
     if (!mounted) return;
     unawaited(AppStateScope.read(context).syncNow());
     Navigator.of(context).pop(true);
@@ -1218,95 +1430,118 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   @override
   Widget build(BuildContext context) {
     final device = deviceTypeOf(MediaQuery.sizeOf(context).width);
-    final child = AppStateScope.of(context).activeChild;
+    final appState = AppStateScope.read(context);
+    Child? child;
+    for (final c in appState.children) {
+      if (c.id == widget.childId) {
+        child = c;
+        break;
+      }
+    }
+    child ??= appState.activeChild;
+    final dirty = _isDirty;
+    _wasDirty = dirty;
 
     final form = _buildForm(child?.name ?? '');
 
-    return Scaffold(
-      appBar: AppBar(
-        // 删除按钮从这里挪到底部拇指区：顶部小图标太容易误触，
-        // 且 destructive 操作应该和「保存」放在一起让人先看到再决定。
-        title: Text(_isEdit ? '编辑作业' : '新建作业'),
-      ),
-      body: device == DeviceType.expanded
-          ? SafeArea(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 480,
-                    child: Column(
-                      children: [
-                        Expanded(child: form),
-                        _bottomBar(),
-                      ],
+    return PopScope(
+      canPop: !dirty && !_busy,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleBack();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          // 删除按钮从这里挪到底部拇指区：顶部小图标太容易误触，
+          // 且 destructive 操作应该和「保存」放在一起让人先看到再决定。
+          title: Text(_isEdit ? '编辑作业' : '新建作业'),
+        ),
+        body: device == DeviceType.expanded
+            ? SafeArea(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 480,
+                      child: Column(
+                        children: [
+                          Expanded(child: form),
+                          _bottomBar(),
+                        ],
+                      ),
                     ),
-                  ),
-                  const VerticalDivider(width: 1),
-                  Expanded(child: _buildPreview(child?.name ?? '')),
+                    const VerticalDivider(width: 1),
+                    Expanded(child: _buildPreview(child?.name ?? '')),
+                  ],
+                ),
+              )
+            : Column(
+                children: [
+                  Expanded(child: form),
+                  _bottomBar(),
                 ],
               ),
-            )
-          : Column(
-              children: [
-                Expanded(child: form),
-                _bottomBar(),
-              ],
-            ),
+      ),
     );
   }
 
   Widget _bottomBar() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(
-        AppSpace.lg,
-        AppSpace.sm + 2,
-        AppSpace.lg,
-        AppSpace.md + 2,
-      ),
       decoration: BoxDecoration(
         color: AppColors.card,
         border: Border(top: BorderSide(color: AppColors.border)),
       ),
-      child: Row(
-        children: [
-          if (_isEdit)
-            Padding(
-              padding: const EdgeInsets.only(right: AppSpace.md),
-              child: SizedBox(
-                width: 96,
-                child: OutlinedButton(
-                  onPressed: _busy ? null : _delete,
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size.fromHeight(50),
-                    foregroundColor: AppColors.dangerInk,
-                    side: BorderSide(
-                      color: AppColors.danger.withValues(alpha: 0.4),
-                    ),
-                    padding: EdgeInsets.zero,
-                    textStyle: const TextStyle(
-                      fontSize: AppText.body,
-                      fontWeight: FontWeight.w600,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppSpace.lg,
+            AppSpace.sm + 2,
+            AppSpace.lg,
+            AppSpace.md + 2,
+          ),
+          child: Row(
+            children: [
+              if (_isEdit)
+                Padding(
+                  padding: const EdgeInsets.only(right: AppSpace.md),
+                  child: SizedBox(
+                    width: 96,
+                    child: OutlinedButton(
+                      onPressed: _busy ? null : _delete,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(50),
+                        foregroundColor: AppColors.dangerInk,
+                        side: BorderSide(
+                          color: AppColors.danger.withValues(alpha: 0.4),
+                        ),
+                        padding: EdgeInsets.zero,
+                        textStyle: const TextStyle(
+                          fontSize: AppText.body,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      child: const Text('删除'),
                     ),
                   ),
-                  child: const Text('删除'),
+                ),
+              Expanded(
+                child: PrimaryAction(
+                  label: _isEdit ? '保存修改' : '发布布置',
+                  busy: _busy,
+                  onPressed: _save,
                 ),
               ),
-            ),
-          Expanded(
-            child: PrimaryAction(
-              label: _isEdit ? '保存修改' : '发布布置',
-              busy: _busy,
-              onPressed: _save,
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildForm(String childName) {
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(
         AppSpace.lg,
         AppSpace.md,
@@ -1415,26 +1650,24 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
           controller: _contentController,
           maxLines: 9,
           minLines: 4,
-          maxLength: 1400,
           keyboardType: TextInputType.multiline,
-          // 计数只算正经文字，标记不算字数
-          buildCounter: (
-            context, {
-            required currentLength,
-            required isFocused,
-            maxLength,
-          }) {
-            final n = plainLength(_contentController.text);
-            return Text(
-              '$n / 1000',
-              style: TextStyle(
-                fontSize: 11,
-                color: n > 1000 ? AppColors.danger : AppColors.textTertiary,
-              ),
-            );
-          },
-          decoration: const InputDecoration(
+          // 不对原始文本设 maxLength 硬截断，避免大量 [图N] 标记被从中间截断；
+          // 计数通过 ValueListenableBuilder 局部刷新，不触发整页 rebuild。
+          decoration: InputDecoration(
             hintText: '例如：练习册 P32–P34 全部做完，错题订正\n可直接把微信里的作业消息连图一起粘进来',
+            counter: ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _contentController,
+              builder: (_, value, __) {
+                final n = plainLength(value.text);
+                return Text(
+                  '$n / 1000',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: n > 1000 ? AppColors.danger : AppColors.textTertiary,
+                  ),
+                );
+              },
+            ),
           ),
           onChanged: _onContentChanged,
           // 长按菜单里补一个「粘贴图片」：文字粘贴走系统，图片走原生通道
@@ -1513,13 +1746,24 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
               if (_images.isNotEmpty) ...[
                 const SizedBox(height: AppSpace.sm + 2),
                 TextButton.icon(
-                  onPressed: () => setState(() {
-                    _images.clear();
-                    _imageKeys.clear();
-                    final t = normalizeBody(_contentController.text, 0);
-                    _contentController.text = t;
-                    _lastText = t;
-                  }),
+                  onPressed: () {
+                    for (final path in _images) {
+                      if (_ownedTempFiles.remove(path)) {
+                        unawaited(_deleteTempFile(path));
+                      }
+                    }
+                    setState(() {
+                      _images.clear();
+                      _imageKeys.clear();
+                      _cachedImageBytes = 0;
+                      final t = stripImageMarkers(_contentController.text);
+                      _contentController.value = TextEditingValue(
+                        text: t,
+                        selection: TextSelection.collapsed(offset: t.length),
+                      );
+                      _lastText = t;
+                    });
+                  },
                   icon: const Icon(Icons.delete_sweep_outlined, size: 16),
                   label: const Text('清空全部图片'),
                   style: TextButton.styleFrom(
@@ -1608,6 +1852,26 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
                   ),
                 ],
               ),
+              if (_busyHint != null) ...[
+                const SizedBox(height: AppSpace.sm),
+                Row(
+                  children: [
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: AppSpace.sm),
+                    Text(
+                      _busyHint!,
+                      style: TextStyle(
+                        fontSize: AppText.caption,
+                        color: AppColors.primaryInk,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: AppSpace.sm),
               Text(
                 '支持视频 MP4/MOV/WebM（单个不超过 100 MB）、PDF/DOCX（不超过 20 MB）和网页链接。'
@@ -1805,10 +2069,6 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
   }
 
   Widget _buildPreview(String childName) {
-    final subject = _useCustomSubject
-        ? _customSubjectController.text.trim()
-        : _subject;
-    final content = _contentController.text.trim();
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
       child: ReadingWidth(
@@ -1820,81 +2080,93 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
               style: TextStyle(fontSize: 12, color: AppColors.textTertiary),
             ),
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(AppSpace.lg),
-              decoration: BoxDecoration(
-                color: AppColors.card,
-                borderRadius: BorderRadius.circular(AppRadius.md),
-                border: Border.all(color: AppColors.border),
-                boxShadow: AppShadow.s1,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      SubjectTag(subject: subject.isEmpty ? '未选' : subject),
-                      const Spacer(),
-                      Text(
-                        humanDate(_date),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: AppColors.textTertiary,
-                        ),
-                      ),
-                    ],
+            ListenableBuilder(
+              listenable: Listenable.merge([
+                _contentController,
+                _customSubjectController,
+              ]),
+              builder: (context, _) {
+                final subject = _useCustomSubject
+                    ? _customSubjectController.text.trim()
+                    : _subject;
+                final content = _contentController.text.trim();
+                return Container(
+                  padding: const EdgeInsets.all(AppSpace.lg),
+                  decoration: BoxDecoration(
+                    color: AppColors.card,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    border: Border.all(color: AppColors.border),
+                    boxShadow: AppShadow.s1,
                   ),
-                  const SizedBox(height: 10),
-                  if (content.isEmpty &&
-                      _images.isEmpty &&
-                      _attachments.isEmpty)
-                    Text(
-                      '（这里显示作业内容）',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppColors.textTertiary,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          SubjectTag(subject: subject.isEmpty ? '未选' : subject),
+                          const Spacer(),
+                          Text(
+                            humanDate(_date),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppColors.textTertiary,
+                            ),
+                          ),
+                        ],
                       ),
-                    )
-                  else ...[
-                    // 预览就是孩子端看到的样子：图片按 [图N] 的位置混排
-                    RichBody(
-                      content: content,
-                      images: _refs,
-                      layout: RichImageLayout.grid,
-                      singleImageWidth: 200,
-                      style: TextStyle(
-                        fontSize: 14,
-                        height: 1.7,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    if (_attachments.isNotEmpty) ...[
-                      const SizedBox(height: AppSpace.sm),
-                      AttachmentList(attachments: _attachments, dense: true),
-                    ],
-                  ],
-                  if (_remindEnabled && _remindAt != null) ...[
-                    const SizedBox(height: AppSpace.md),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.notifications_active_outlined,
-                          size: 13,
-                          color: AppColors.primaryInk,
-                        ),
-                        const SizedBox(width: 4),
+                      const SizedBox(height: 10),
+                      if (content.isEmpty &&
+                          _images.isEmpty &&
+                          _attachments.isEmpty)
                         Text(
-                          '定时提醒：${formatDateTimeSeconds(_minuteFloor(_remindAt!).millisecondsSinceEpoch)}',
+                          '（这里显示作业内容）',
                           style: TextStyle(
-                            fontSize: AppText.caption,
-                            color: AppColors.textSecondary,
+                            fontSize: 14,
+                            color: AppColors.textTertiary,
+                          ),
+                        )
+                      else ...[
+                        // 预览就是孩子端看到的样子：图片按 [图N] 的位置混排
+                        RichBody(
+                          content: content,
+                          images: _refs,
+                          layout: RichImageLayout.grid,
+                          singleImageWidth: 200,
+                          style: TextStyle(
+                            fontSize: 14,
+                            height: 1.7,
+                            color: AppColors.textPrimary,
                           ),
                         ),
+                        if (_attachments.isNotEmpty) ...[
+                          const SizedBox(height: AppSpace.sm),
+                          AttachmentList(attachments: _attachments, dense: true),
+                        ],
                       ],
-                    ),
-                  ],
-                ],
-              ),
+                      if (_remindEnabled && _remindAt != null) ...[
+                        const SizedBox(height: AppSpace.md),
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.notifications_active_outlined,
+                              size: 13,
+                              color: AppColors.primaryInk,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '定时提醒：${formatDateTimeSeconds(_minuteFloor(_remindAt!).millisecondsSinceEpoch)}',
+                              style: TextStyle(
+                                fontSize: AppText.caption,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -2005,7 +2277,7 @@ class _AddImageTile extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(Icons.add, size: 22, color: AppColors.textTertiary),
-                    SizedBox(height: 2),
+                    const SizedBox(height: 2),
                     Text(
                       '添加',
                       style: TextStyle(
@@ -2017,6 +2289,66 @@ class _AddImageTile extends StatelessWidget {
                 ),
         ),
       ),
+    );
+  }
+}
+
+/// 添加链接弹窗：独立持有 TextEditingController，避免关闭动画期间提前 dispose。
+class _AddLinkDialog extends StatefulWidget {
+  const _AddLinkDialog({required this.initialUrl});
+
+  final String initialUrl;
+
+  @override
+  State<_AddLinkDialog> createState() => _AddLinkDialogState();
+}
+
+class _AddLinkDialogState extends State<_AddLinkDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('添加链接'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _ctrl,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              hintText: 'https://…',
+              helperText: '会尝试抓取网页标题和缩略图，抓不到就显示链接本身',
+              helperMaxLines: 2,
+            ),
+            onSubmitted: (v) => Navigator.pop(context, v),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _ctrl.text),
+          child: const Text('添加'),
+        ),
+      ],
     );
   }
 }

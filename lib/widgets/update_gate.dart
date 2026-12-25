@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
@@ -16,21 +18,52 @@ class UpdateGate extends StatefulWidget {
   State<UpdateGate> createState() => _UpdateGateState();
 }
 
-class _UpdateGateState extends State<UpdateGate> {
+class _UpdateGateState extends State<UpdateGate> with WidgetsBindingObserver {
+  bool _dialogOpen = false;
+  int? _dismissedVersionCode;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // 等首帧画完再查：启动瞬间网络正忙着同步，别抢带宽，
     // 也别让一个更新弹窗盖住用户刚打开就要看的内容。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _check());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(_check(delay: const Duration(seconds: 3))),
+    );
   }
 
-  Future<void> _check() async {
-    await Future<void>.delayed(const Duration(seconds: 3));
-    if (!mounted) return;
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 离线冷启动后联网回到前台、或长期常驻跨天时自动补查（UpdateService 内含 6h 节流）
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_check(delay: Duration.zero));
+    }
+  }
+
+  Future<void> _check({required Duration delay}) async {
+    if (delay > Duration.zero) await Future<void>.delayed(delay);
+    if (!mounted || _dialogOpen) return;
     final release = await UpdateService.instance.autoCheck();
-    if (release == null || !mounted) return;
-    await showUpdateDialog(context, release);
+    if (release == null || !mounted || _dialogOpen) return;
+    if (!release.forceUpdate && _dismissedVersionCode == release.versionCode) {
+      return;
+    }
+    _dialogOpen = true;
+    try {
+      await showUpdateDialog(context, release);
+      if (!release.forceUpdate) {
+        _dismissedVersionCode = release.versionCode;
+      }
+    } finally {
+      _dialogOpen = false;
+    }
   }
 
   @override
@@ -144,12 +177,12 @@ Future<void> showUpdateDialog(BuildContext context, AppRelease release) {
             FilledButton(
               style: FilledButton.styleFrom(minimumSize: const Size(96, 42)),
               onPressed: () async {
-                final ok = await UpdateService.instance.openDownload();
+                final ok =
+                    await UpdateService.instance.openDownload(release.downloadUrl);
                 if (!ctx.mounted) return;
                 if (ok) {
-                  // 已经交给浏览器了，弹窗留着只会让用户从浏览器切回来时
-                  // 又看见一遍。强制更新场景下次冷启动会重新弹。
-                  Navigator.pop(ctx);
+                  // 非强更交由浏览器后收起弹窗；强更必须保留弹窗，避免用户从浏览器返回绕过强制更新。
+                  if (!release.forceUpdate) Navigator.pop(ctx);
                   return;
                 }
                 ScaffoldMessenger.of(ctx).showSnackBar(

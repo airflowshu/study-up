@@ -65,7 +65,7 @@ class RoleSelectPage extends StatelessWidget {
           icon: Icons.child_care_rounded,
           color: AppColors.success,
           title: '我是孩子',
-          subtitle: '输入名字，查看今天的作业',
+          subtitle: '输入家庭码和名字，查看今天的作业',
           onTap: () {
             Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const ChildLoginPage()),
@@ -82,15 +82,20 @@ class RoleSelectPage extends StatelessWidget {
 
     if (device == DeviceType.expanded) {
       return Scaffold(
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 64),
-            child: Row(
-              children: [
-                Expanded(child: brand),
-                const SizedBox(width: 64),
-                SizedBox(width: 380, child: actions),
-              ],
+        body: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 64, vertical: 32),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 920),
+                child: Row(
+                  children: [
+                    Expanded(child: brand),
+                    const SizedBox(width: 64),
+                    SizedBox(width: 380, child: actions),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -130,62 +135,74 @@ Future<void> _enterParent(BuildContext context, AppState state) async {
 
   final controller = TextEditingController();
   String? error;
+  var busy = false;
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setLocal) => AlertDialog(
-        title: const Text('输入家庭码'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '家庭码在家长端「设置」里，6 位字符。验证一次后就不用再输了。',
-              style: TextStyle(
-                fontSize: 12,
-                height: 1.6,
-                color: AppColors.textSecondary,
+      builder: (ctx, setLocal) {
+        Future<void> submit() async {
+          if (busy) return;
+          setLocal(() {
+            busy = true;
+            error = null;
+          });
+          final r = await state.verifyParent(code: controller.text);
+          if (!ctx.mounted) return;
+          if (!r) {
+            setLocal(() {
+              busy = false;
+              error = '家庭码不对';
+            });
+            return;
+          }
+          Navigator.pop(ctx, true);
+        }
+
+        return AlertDialog(
+          title: const Text('输入家庭码'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '家庭码在家长端「设置」里，6 位字符。验证一次后就不用再输了。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.6,
+                  color: AppColors.textSecondary,
+                ),
               ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                maxLength: 6,
+                textCapitalization: TextCapitalization.characters,
+                decoration: InputDecoration(
+                  hintText: '例如 7K3M9Q',
+                  counterText: '',
+                  errorText: error,
+                ),
+                onSubmitted: (_) => submit(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              maxLength: 6,
-              textCapitalization: TextCapitalization.characters,
-              decoration: InputDecoration(
-                hintText: '例如 7K3M9Q',
-                counterText: '',
-                errorText: error,
-              ),
-              onSubmitted: (_) async {
-                final r = await state.verifyParent(code: controller.text);
-                if (ctx.mounted) Navigator.pop(ctx, r);
-              },
+            FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(88, 40)),
+              onPressed: busy ? null : submit,
+              child: const Text('确定'),
             ),
           ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(minimumSize: const Size(88, 40)),
-            onPressed: () async {
-              final r = await state.verifyParent(code: controller.text);
-              if (!r) {
-                setLocal(() => error = '家庭码不对');
-                return;
-              }
-              if (ctx.mounted) Navigator.pop(ctx, true);
-            },
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+        );
+      },
     ),
   );
+  controller.dispose();
   if (ok == true) await state.setRole(Role.parent);
 }
 

@@ -77,9 +77,19 @@ class RichBody extends StatelessWidget {
       );
     }
     if (layout == RichImageLayout.folded) {
-      return StackedImages(images: refs, tile: 92);
+      return StackedImages(
+        images: refs,
+        tile: 92,
+        imageNumbers: indexes,
+        onTapImage: (i) => openImageViewer(context, images, indexes[i] - 1),
+      );
     }
-    return ImageGrid(images: refs, maxColumns: 6);
+    return ImageGrid(
+      images: refs,
+      maxColumns: 6,
+      imageNumbers: indexes,
+      onTapImage: (i) => openImageViewer(context, images, indexes[i] - 1),
+    );
   }
 }
 
@@ -96,6 +106,7 @@ class _SingleImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     // 固定 3:4 的框：图片加载前后高度不变，列表不会跳。
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -106,7 +117,10 @@ class _SingleImage extends StatelessWidget {
           width: width,
           height: width * 4 / 3,
           color: AppColors.surface2,
-          child: buildImageRef(ref, thumbWidth: (width * 2).round()),
+          child: buildImageRef(
+            ref,
+            thumbWidth: (width * dpr).round().clamp(128, 1440),
+          ),
         ),
       ),
     );

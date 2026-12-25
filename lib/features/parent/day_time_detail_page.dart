@@ -33,7 +33,8 @@ class _DayTimeDetailPageState extends State<DayTimeDetailPage> {
   final _repo = Repository.instance;
 
   Map<String, int> _bySubject = {};
-  List<HomeworkSession> _sessions = [];
+  List<MapEntry<String, int>> _sortedSubjects = const [];
+  Map<String, List<HomeworkSession>> _sessionsBySubject = const {};
   bool _loading = true;
 
   @override
@@ -58,9 +59,19 @@ class _DayTimeDetailPageState extends State<DayTimeDetailPage> {
         await _repo.subjectSecondsOnDate(widget.child.id, widget.date);
     final sessions = await _repo.sessionsOfDate(widget.child.id, widget.date);
     if (!mounted) return;
+    final sortedSubjects = bySubject.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final grouped = <String, List<HomeworkSession>>{};
+    for (final s in sessions) {
+      grouped.putIfAbsent(s.subject, () => []).add(s);
+    }
+    for (final list in grouped.values) {
+      list.sort((a, b) => a.startAt.compareTo(b.startAt));
+    }
     setState(() {
       _bySubject = bySubject;
-      _sessions = sessions;
+      _sortedSubjects = sortedSubjects;
+      _sessionsBySubject = grouped;
       _loading = false;
     });
   }
@@ -81,6 +92,7 @@ class _DayTimeDetailPageState extends State<DayTimeDetailPage> {
             : RefreshIndicator(
                 onRefresh: _load,
                 child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
                   padding: EdgeInsets.fromLTRB(
                     wide ? 28 : 16,
                     8,
@@ -168,8 +180,7 @@ class _DayTimeDetailPageState extends State<DayTimeDetailPage> {
   }
 
   List<Widget> _subjectBars() {
-    final entries = _bySubject.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+    final entries = _sortedSubjects;
     final maxSeconds = entries.isEmpty ? 1 : entries.first.value;
     return [
       for (final e in entries)
@@ -186,13 +197,9 @@ class _DayTimeDetailPageState extends State<DayTimeDetailPage> {
   /// 这里全展开——家长点进明细就是想知道"什么时候做的、做了多久"。
   List<Widget> _sessionBlocks() {
     final out = <Widget>[];
-    final entries = _bySubject.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    for (final e in entries) {
-      final mine =
-          _sessions.where((s) => s.subject == e.key).toList()
-            ..sort((a, b) => a.startAt.compareTo(b.startAt));
-      if (mine.isEmpty) continue;
+    for (final e in _sortedSubjects) {
+      final mine = _sessionsBySubject[e.key];
+      if (mine == null || mine.isEmpty) continue;
       out.addAll([
         const SizedBox(height: 18),
         _SectionTitle('${e.key} · 每次进入'),

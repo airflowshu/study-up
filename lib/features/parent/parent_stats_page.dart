@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/breakpoints.dart';
@@ -41,19 +43,33 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
   Map<String, int> _bySubject = {};
   Map<String, int> _byDay = {};
   Map<String, Set<String>> _subjectsPerDay = {};
+  List<MapEntry<String, int>> _sortedSubjects = const [];
+  List<MapEntry<String, int>> _sortedDays = const [];
   bool _loading = true;
   bool _showAllDays = false;
 
   /// 已加载区间，切页回来没变就不重复拉网络。
   String _loadedRange = '';
   String _loadedChild = '';
+  int _lastStamp = -1;
+  String? _lastChildId;
+  int _loadSeq = 0;
 
   Child? get _child => AppStateScope.of(context).activeChild;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final state = AppStateScope.of(context);
+    final childId = state.activeChild?.id;
+    final stamp = state.syncStamp;
+    if (childId != _lastChildId || stamp != _lastStamp) {
+      final changed = _lastChildId != null &&
+          (childId != _lastChildId || stamp != _lastStamp);
+      _lastChildId = childId;
+      _lastStamp = stamp;
+      unawaited(_load(force: changed));
+    }
   }
 
   // ---------------- 区间 ----------------
@@ -112,9 +128,10 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
   // ---------------- 数据 ----------------
 
   Future<void> _load({bool force = false}) async {
-    final child = _child;
+    if (!mounted) return;
+    final child = AppStateScope.read(context).activeChild;
     if (child == null) {
-      if (mounted) setState(() => _loading = false);
+      setState(() => _loading = false);
       return;
     }
     final from = _from;
@@ -122,7 +139,8 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
     final key = '${child.id}|$from|$to';
     if (!force && key == _loadedRange && _loadedChild == child.id) return;
 
-    if (mounted) setState(() => _loading = true);
+    final seq = ++_loadSeq;
+    setState(() => _loading = true);
 
     // 计时记录在孩子那台设备上，这里按当前区间拉一次。
     // 日视图是一天、年视图是一年，都只发一条请求。
@@ -132,15 +150,24 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
     } catch (_) {
       // 断网就用本地已有的，不拦页面
     }
+    if (!mounted || seq != _loadSeq) return;
 
     final bySubject = await _repo.subjectSecondsInRange(child.id, from, to);
     final byDay = await _repo.daySecondsInRange(child.id, from, to);
     final perDay = await _repo.subjectsPerDayInRange(child.id, from, to);
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
+
+    final sortedSubjects = bySubject.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final sortedDays = byDay.entries.toList()
+      ..sort((a, b) => b.key.compareTo(a.key));
+
     setState(() {
       _bySubject = bySubject;
       _byDay = byDay;
       _subjectsPerDay = perDay;
+      _sortedSubjects = sortedSubjects;
+      _sortedDays = sortedDays;
       _loading = false;
       _loadedRange = key;
       _loadedChild = child.id;
@@ -150,7 +177,23 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
 
   // ---------------- 交互 ----------------
 
+  bool get _canShiftNext {
+    if (_customFrom != null) return true;
+    final now = DateTime.now();
+    switch (_mode) {
+      case _Mode.day:
+        return DateTime(_anchor.year, _anchor.month, _anchor.day)
+            .isBefore(DateTime(now.year, now.month, now.day));
+      case _Mode.month:
+        return _anchor.year < now.year ||
+            (_anchor.year == now.year && _anchor.month < now.month);
+      case _Mode.year:
+        return _anchor.year < now.year;
+    }
+  }
+
   void _shift(int delta) {
+    if (delta > 0 && !_canShiftNext) return;
     setState(() {
       _customFrom = null;
       _customTo = null;
@@ -245,6 +288,7 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
           child: RefreshIndicator(
             onRefresh: () => _load(force: true),
             child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
               children: [
                 _ModeSelector(mode: _mode, onChanged: _selectMode),
@@ -253,7 +297,7 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
                   label: _rangeLabel,
                   sub: '$_from 至 $_to',
                   onPrev: () => _shift(-1),
-                  onNext: () => _shift(1),
+                  onNext: _canShiftNext ? () => _shift(1) : null,
                 ),
                 const SizedBox(height: AppSpace.sm + 2),
                 Row(
@@ -363,8 +407,7 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
   }
 
   List<Widget> _subjectBars() {
-    final entries = _bySubject.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+    final entries = _sortedSubjects;
     final maxSeconds = entries.isEmpty ? 1 : entries.first.value;
     final total = _totalSeconds;
     return [
@@ -420,9 +463,9 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
   }
 
   Widget _dayList() {
-    final entries = _byDay.entries.toList()
-      ..sort((a, b) => b.key.compareTo(a.key));
-    final showAll = _showAllDays || entries.length <= 3;
+    final entries = _sortedDays;
+    final collapsible = entries.length > 3;
+    final showAll = _showAllDays || !collapsible;
     final visible = showAll ? entries : entries.take(3).toList();
 
     return Container(
@@ -448,10 +491,10 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
               onTap: () => _openDay(visible[i].key),
             ),
           ],
-          if (!showAll) ...[
+          if (collapsible) ...[
             const Divider(height: 1, indent: 14, endIndent: 14),
             InkWell(
-              onTap: () => setState(() => _showAllDays = true),
+              onTap: () => setState(() => _showAllDays = !_showAllDays),
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 14,
@@ -460,7 +503,9 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
                 child: Row(
                   children: [
                     Text(
-                      '查看全部 ${entries.length} 天',
+                      _showAllDays
+                          ? '收起列表'
+                          : '查看全部 ${entries.length} 天',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -469,7 +514,9 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
                     ),
                     const Spacer(),
                     Icon(
-                      Icons.chevron_right_rounded,
+                      _showAllDays
+                          ? Icons.expand_less_rounded
+                          : Icons.chevron_right_rounded,
                       size: 16,
                       color: AppColors.seed,
                     ),
@@ -494,13 +541,15 @@ class _ParentStatsPageState extends State<ParentStatsPage> {
   }
 
   Future<void> _openDay(String date) async {
-    final child = _child;
+    final child = AppStateScope.read(context).activeChild;
     if (child == null) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => DayTimeDetailPage(child: child, date: date),
       ),
     );
+    if (!mounted) return;
+    await _load(force: true);
   }
 }
 
@@ -564,13 +613,13 @@ class _RangeBar extends StatelessWidget {
     required this.label,
     required this.sub,
     required this.onPrev,
-    required this.onNext,
+    this.onNext,
   });
 
   final String label;
   final String sub;
   final VoidCallback onPrev;
-  final VoidCallback onNext;
+  final VoidCallback? onNext;
 
   @override
   Widget build(BuildContext context) {
@@ -623,7 +672,7 @@ class _Chev extends StatelessWidget {
   const _Chev({required this.icon, required this.onTap});
 
   final IconData icon;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -632,7 +681,11 @@ class _Chev extends StatelessWidget {
       radius: 22,
       child: Padding(
         padding: const EdgeInsets.all(6),
-        child: Icon(icon, size: 22, color: AppColors.textSecondary),
+        child: Icon(
+          icon,
+          size: 22,
+          color: onTap == null ? AppColors.textDisabled : AppColors.textSecondary,
+        ),
       ),
     );
   }
@@ -770,15 +823,40 @@ class _CustomRangeSheet extends StatefulWidget {
 }
 
 class _CustomRangeSheetState extends State<_CustomRangeSheet> {
-  late DateTime _from = parseDateKey(widget.from);
-  late DateTime _to = parseDateKey(widget.to);
+  static final DateTime _firstDate = DateTime(2020);
+
+  late DateTime _from;
+  late DateTime _to;
+
+  @override
+  void initState() {
+    super.initState();
+    final today = _today();
+    // 月/年视图传入的 _to 往往是月末/年末的未来日期；钳制到今天避免 showDatePicker 断言崩溃
+    _from = _clampDate(parseDateKey(widget.from), _firstDate, today);
+    _to = _clampDate(parseDateKey(widget.to), _firstDate, today);
+    if (_to.isBefore(_from)) _to = _from;
+  }
+
+  static DateTime _today() {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day);
+  }
+
+  static DateTime _clampDate(DateTime d, DateTime min, DateTime max) {
+    if (d.isBefore(min)) return min;
+    if (d.isAfter(max)) return max;
+    return d;
+  }
 
   Future<void> _pick(bool isFrom) async {
+    final lastDate = _today();
+    final initial = _clampDate(isFrom ? _from : _to, _firstDate, lastDate);
     final picked = await showDatePicker(
       context: context,
-      initialDate: isFrom ? _from : _to,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now().add(const Duration(days: 1)),
+      initialDate: initial,
+      firstDate: _firstDate,
+      lastDate: lastDate,
       helpText: isFrom ? '开始日期' : '结束日期',
       cancelText: '取消',
       confirmText: '确定',
@@ -797,7 +875,7 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
 
   void _preset(String name) {
     final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
+    final today = _today();
     late DateTime from;
     late DateTime to;
     switch (name) {
@@ -808,18 +886,22 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
         from = today.subtract(const Duration(days: 29));
         to = today;
       case '本学期':
-        // 9 月之后算秋季学期，否则算春季学期（2 月开学）
-        from = now.month >= 9
-            ? DateTime(now.year, 9, 1)
-            : DateTime(now.year, 2, 1);
+        // 9–12 月属当年秋季学期；1 月仍属上一年秋季学期；2–8 月属春季学期
+        if (now.month >= 9) {
+          from = DateTime(now.year, 9, 1);
+        } else if (now.month == 1) {
+          from = DateTime(now.year - 1, 9, 1);
+        } else {
+          from = DateTime(now.year, 2, 1);
+        }
         to = today;
       default: // 暑假
         from = DateTime(now.month >= 7 ? now.year : now.year - 1, 7, 1);
         to = DateTime(from.year, 8, 31);
     }
     setState(() {
-      _from = from;
-      _to = to.isAfter(today) ? today : to;
+      _from = _clampDate(from, _firstDate, today);
+      _to = _clampDate(to, _firstDate, today);
       if (_to.isBefore(_from)) _to = _from;
     });
   }

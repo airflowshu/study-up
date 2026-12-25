@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/breakpoints.dart';
@@ -8,7 +10,15 @@ import '../../models/models.dart';
 import '../../state/app_state.dart';
 import '../../widgets/common.dart';
 import '../../widgets/homework_card.dart';
+import '../shared/homework_detail_page.dart';
 import 'homework_edit_page.dart';
+
+class _HistoryDateHeader {
+  const _HistoryDateHeader(this.date, this.doneCount, this.totalCount);
+  final String date;
+  final int doneCount;
+  final int totalCount;
+}
 
 /// 家长端历史：按日期倒序看所有布置过的作业。
 /// 平板横屏下左侧是日期索引，右侧是当日各科。
@@ -28,50 +38,96 @@ class _HistoryPageState extends State<HistoryPage> {
   String _subjectFilter = '全部';
   String? _selectedDate;
 
+  // 缓存派生结果，避免每次 build() 重复筛选、分组、排序与整表实例化
+  List<String> _subjects = const ['全部'];
+  Map<String, List<Homework>> _grouped = const {};
+  List<String> _dates = const [];
+  List<Object> _flatEntries = const [];
+
+  int _lastStamp = -1;
+  String? _lastChildId;
+  int _loadSeq = 0;
+
   @override
-  void initState() {
-    super.initState();
-    _load();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final state = AppStateScope.of(context);
+    final stamp = state.syncStamp;
+    final childId = state.activeChild?.id;
+    if (stamp != _lastStamp || childId != _lastChildId) {
+      final childChanged = _lastChildId != null && childId != _lastChildId;
+      _lastStamp = stamp;
+      _lastChildId = childId;
+      if (childChanged) {
+        _selectedDate = null;
+        _subjectFilter = '全部';
+        _loading = true;
+      }
+      unawaited(_load());
+    }
+  }
+
+  void _rebuildDerived() {
+    final subjectSet = <String>{};
+    for (final hw in _all) {
+      subjectSet.add(hw.subject);
+    }
+    final sortedSubjects = subjectSet.toList()..sort();
+    _subjects = ['全部', ...sortedSubjects];
+    // 删掉当前筛选学科的最后一条作业后自动回到「全部」，避免停在空筛选卡出白屏
+    if (!_subjects.contains(_subjectFilter)) {
+      _subjectFilter = '全部';
+    }
+
+    final filtered = _subjectFilter == '全部'
+        ? _all
+        : _all.where((e) => e.subject == _subjectFilter).toList();
+    final map = <String, List<Homework>>{};
+    for (final hw in filtered) {
+      map.putIfAbsent(hw.date, () => []).add(hw);
+    }
+    final dates = map.keys.toList()..sort((a, b) => b.compareTo(a));
+    _dates = dates;
+    _grouped = {for (final k in dates) k: map[k]!};
+
+    final flat = <Object>[];
+    for (final d in dates) {
+      final list = _grouped[d]!;
+      final done = list.where((e) => e.isDone).length;
+      flat.add(_HistoryDateHeader(d, done, list.length));
+      flat.addAll(list);
+    }
+    _flatEntries = flat;
+    if (_selectedDate == null || !_grouped.containsKey(_selectedDate)) {
+      _selectedDate = dates.isEmpty ? null : dates.first;
+    }
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
+    final seq = ++_loadSeq;
     final child = AppStateScope.read(context).activeChild;
     if (child == null) {
-      setState(() => _loading = false);
+      setState(() {
+        _all = [];
+        _rebuildDerived();
+        _loading = false;
+      });
       return;
     }
     final rows = await _repo.homeworkAll(child.id);
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _all = rows;
+      _rebuildDerived();
       _loading = false;
-      if (_selectedDate == null && rows.isNotEmpty) {
-        _selectedDate = rows.first.date;
-      }
     });
   }
 
-  List<Homework> get _filtered => _subjectFilter == '全部'
-      ? _all
-      : _all.where((e) => e.subject == _subjectFilter).toList();
-
-  Map<String, List<Homework>> get _grouped {
-    final map = <String, List<Homework>>{};
-    for (final hw in _filtered) {
-      map.putIfAbsent(hw.date, () => []).add(hw);
-    }
-    final keys = map.keys.toList()..sort((a, b) => b.compareTo(a));
-    return {for (final k in keys) k: map[k]!};
-  }
-
-  List<String> get _subjects {
-    final set = <String>{};
-    for (final hw in _all) {
-      set.add(hw.subject);
-    }
-    final list = set.toList();
-    list.sort();
-    return ['全部', ...list];
+  Future<void> _onRefresh() async {
+    await AppStateScope.read(context).syncNow();
+    if (!mounted) return;
+    await _load();
   }
 
   Future<void> _openEdit(Homework hw) async {
@@ -84,7 +140,24 @@ class _HistoryPageState extends State<HistoryPage> {
         ),
       ),
     );
-    _load();
+    if (!mounted) return;
+    await _load();
+  }
+
+  Future<void> _openDetail(Homework hw) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => HomeworkDetailPage(
+          homework: hw,
+          onEdit: (current) async {
+            await _openEdit(current);
+            return _repo.homeworkById(current.id);
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    await _load();
   }
 
   @override
@@ -93,22 +166,31 @@ class _HistoryPageState extends State<HistoryPage> {
       return const Center(child: CircularProgressIndicator());
     }
     if (_all.isEmpty) {
-      return const EmptyState(
-        title: '还没有历史记录',
-        hint: '布置过的作业会按日期存在这里',
-        icon: Icons.history_rounded,
+      return RefreshIndicator(
+        onRefresh: _onRefresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.only(top: 60),
+          children: const [
+            EmptyState(
+              title: '还没有历史记录',
+              hint: '布置过的作业会按日期存在这里',
+              icon: Icons.history_rounded,
+            ),
+          ],
+        ),
       );
     }
 
     final filterBar = _buildFilterBar();
 
     if (widget.device == DeviceType.expanded) {
-      final grouped = _grouped;
-      final dates = grouped.keys.toList();
-      final activeDate = _selectedDate != null && grouped.containsKey(_selectedDate)
-          ? _selectedDate!
-          : (dates.isEmpty ? null : dates.first);
-      final dayItems = activeDate == null ? <Homework>[] : grouped[activeDate]!;
+      final activeDate =
+          _selectedDate != null && _grouped.containsKey(_selectedDate)
+              ? _selectedDate!
+              : (_dates.isEmpty ? null : _dates.first);
+      final dayItems =
+          activeDate == null ? const <Homework>[] : _grouped[activeDate]!;
 
       return SafeArea(
         child: Column(
@@ -121,9 +203,9 @@ class _HistoryPageState extends State<HistoryPage> {
                     width: 240,
                     child: ListView.builder(
                       padding: const EdgeInsets.symmetric(vertical: 8),
-                      itemCount: dates.length,
+                      itemCount: _dates.length,
                       itemBuilder: (context, i) {
-                        final d = dates[i];
+                        final d = _dates[i];
                         final selected = d == activeDate;
                         return InkWell(
                           onTap: () => setState(() => _selectedDate = d),
@@ -160,7 +242,7 @@ class _HistoryPageState extends State<HistoryPage> {
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        '${grouped[d]!.length} 科',
+                                        '${_grouped[d]!.length} 科',
                                         style: TextStyle(
                                           fontSize: 11,
                                           color: AppColors.textTertiary,
@@ -181,18 +263,23 @@ class _HistoryPageState extends State<HistoryPage> {
                   ),
                   const VerticalDivider(width: 1),
                   Expanded(
-                    child: ListView.separated(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: dayItems.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 10),
-                      itemBuilder: (context, i) {
-                        final hw = dayItems[i];
-                        return HomeworkCard(
-                          homework: hw,
-                          onTap: () => _openEdit(hw),
-                          onEdit: () => _openEdit(hw),
-                        );
-                      },
+                    child: RefreshIndicator(
+                      onRefresh: _onRefresh,
+                      child: ListView.separated(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.all(16),
+                        itemCount: dayItems.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (context, i) {
+                          final hw = dayItems[i];
+                          return HomeworkCard(
+                            key: ValueKey(hw.id),
+                            homework: hw,
+                            onTap: () => _openDetail(hw),
+                            onEdit: () => _openEdit(hw),
+                          );
+                        },
+                      ),
                     ),
                   ),
                 ],
@@ -203,53 +290,59 @@ class _HistoryPageState extends State<HistoryPage> {
       );
     }
 
-    // 手机竖屏：日期分组标题 + 卡片
-    final grouped = _grouped;
+    // 手机竖屏：扁平化 ListView.builder 懒加载日期分组标题 + 卡片，支持长学期流畅滚动
     return SafeArea(
       top: false,
       child: Column(
         children: [
           filterBar,
           Expanded(
-            child: ListView(
-              key: const PageStorageKey('history_list'),
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-              children: [
-                for (final entry in grouped.entries) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
-                    child: Row(
-                      children: [
-                        Text(
-                          relativeDate(entry.key),
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.textSecondary,
+            child: RefreshIndicator(
+              onRefresh: _onRefresh,
+              child: ListView.builder(
+                key: const PageStorageKey('history_list'),
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                itemCount: _flatEntries.length,
+                itemBuilder: (context, i) {
+                  final item = _flatEntries[i];
+                  if (item is _HistoryDateHeader) {
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+                      child: Row(
+                        children: [
+                          Text(
+                            relativeDate(item.date),
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textSecondary,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '已完成 ${entry.value.where((e) => e.isDone).length}/${entry.value.length}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: AppColors.textTertiary,
+                          const SizedBox(width: 8),
+                          Text(
+                            '已完成 ${item.doneCount}/${item.totalCount}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: AppColors.textTertiary,
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  for (final hw in entry.value)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: HomeworkCard(
-                        homework: hw,
-                        onTap: () => _openEdit(hw),
-                        onEdit: () => _openEdit(hw),
+                        ],
                       ),
+                    );
+                  }
+                  final hw = item as Homework;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: HomeworkCard(
+                      key: ValueKey(hw.id),
+                      homework: hw,
+                      onTap: () => _openDetail(hw),
+                      onEdit: () => _openEdit(hw),
                     ),
-                ],
-              ],
+                  );
+                },
+              ),
             ),
           ),
         ],
@@ -269,7 +362,10 @@ class _HistoryPageState extends State<HistoryPage> {
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: GestureDetector(
-                onTap: () => setState(() => _subjectFilter = s),
+                onTap: () => setState(() {
+                  _subjectFilter = s;
+                  _rebuildDerived();
+                }),
                 child: Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

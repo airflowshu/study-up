@@ -30,7 +30,9 @@ class ResponsiveScaffold extends StatelessWidget {
     required this.builder,
     this.actions,
     this.railLeading,
+    this.railTrailing,
     this.floatingActionButton,
+    this.animateTabSwitch = true,
   });
 
   final String title;
@@ -40,7 +42,11 @@ class ResponsiveScaffold extends StatelessWidget {
   final Widget Function(BuildContext context, DeviceType device) builder;
   final List<Widget>? actions;
   final Widget? railLeading;
+  final Widget? railTrailing;
   final Widget? floatingActionButton;
+
+  /// 当外层用 `IndexedStack` 保活 Tab 时设为 false，避免每次切页重新挂 `ValueKey(index)` 销毁子树。
+  final bool animateTabSwitch;
 
   @override
   Widget build(BuildContext context) {
@@ -48,6 +54,21 @@ class ResponsiveScaffold extends StatelessWidget {
     final device = deviceTypeOf(width);
 
     if (device == DeviceType.expanded) {
+      final trailing = railTrailing ??
+          (actions != null && actions!.isNotEmpty
+              ? Expanded(
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: actions!,
+                      ),
+                    ),
+                  ),
+                )
+              : null);
       return Scaffold(
         floatingActionButton: floatingActionButton,
         body: Row(
@@ -67,6 +88,7 @@ class ResponsiveScaffold extends StatelessWidget {
                       ),
                     ),
                   ),
+              trailing: trailing,
               destinations: [
                 for (final item in items)
                   NavigationRailDestination(
@@ -110,19 +132,9 @@ class ResponsiveScaffold extends StatelessWidget {
   }
 
   /// 页签切换的过渡。
-  ///
-  /// **只做「进」不做「出」**，这是真机测出来的结论：
-  /// 用 AnimatedSwitcher 做交叉淡入时，两屏各占一半不透明度叠在一起，
-  /// 列表和图表糊成一团双影（连拍里抓到的就是一帧两页叠字）。而真正做成
-  /// 「先出后进」又会留一段空屏闪一下。
-  ///
-  /// 现在的做法：旧屏直接撤掉，新屏从下方 10dp 淡入归位。画面上永远只有
-  /// 一层内容，既没有双影也没有空帧，还跟上「点下去就该换」的直觉。
-  ///
-  /// key 挂 [index]：同一个页面重复构建时不重播，换页签才播。
   Widget _content(BuildContext context, DeviceType device) {
     final page = builder(context, device);
-    if (AppMotion.reduced(context)) return page;
+    if (!animateTabSwitch || AppMotion.reduced(context)) return page;
     return KeyedSubtree(
       key: ValueKey<int>(index),
       child: RevealOnMount(

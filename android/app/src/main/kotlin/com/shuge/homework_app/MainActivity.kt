@@ -6,11 +6,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -33,6 +36,7 @@ import kotlin.math.max
  */
 class MainActivity : FlutterActivity() {
     private val channelName = "com.shuge.homework_app/clipboard"
+    private val wakelockChannelName = "com.shuge.homework_app/wakelock"
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
@@ -65,6 +69,12 @@ class MainActivity : FlutterActivity() {
         nm.createNotificationChannel(channel)
     }
 
+    override fun onDestroy() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        worker.shutdown()
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
@@ -76,13 +86,37 @@ class MainActivity : FlutterActivity() {
                         val maxSide = call.argument<Int>("maxSide") ?: 1600
                         val quality = call.argument<Int>("quality") ?: 85
                         val targets = if (!uris.isNullOrEmpty()) uris else collectImageUris()
-                        worker.execute {
-                            val saved = try {
-                                importImages(targets, maxSide, quality)
-                            } catch (e: Throwable) {
-                                emptyList<String>()
+                        if (worker.isShutdown) {
+                            result.success(emptyList<String>())
+                        } else {
+                            worker.execute {
+                                val saved = try {
+                                    importImages(targets, maxSide, quality)
+                                } catch (e: Throwable) {
+                                    emptyList<String>()
+                                }
+                                main.post { result.success(saved) }
                             }
-                            main.post { result.success(saved) }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, wakelockChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "set" -> {
+                        val on = call.argument<Boolean>("on") ?: false
+                        main.post {
+                            if (!isFinishing && !isDestroyed) {
+                                if (on) {
+                                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                } else {
+                                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                }
+                            }
+                            result.success(null)
                         }
                     }
                     else -> result.notImplemented()
@@ -224,19 +258,75 @@ class MainActivity : FlutterActivity() {
 
     private fun saveOne(raw: String, dir: File, maxSide: Int, quality: Int): String? {
         val uri = Uri.parse(raw)
+        val orientation = readExifOrientation(uri)
         val decoded = decodeSampled(uri, maxSide) ?: return null
-        val target = if (max(decoded.width, decoded.height) > maxSide) {
-            scaleTo(decoded, maxSide)
-        } else {
-            decoded
+        var scaled: Bitmap? = null
+        var oriented: Bitmap? = null
+        try {
+            scaled = if (max(decoded.width, decoded.height) > maxSide) {
+                scaleTo(decoded, maxSide)
+            } else {
+                decoded
+            }
+            oriented = applyExifOrientation(scaled, orientation)
+            val file = File(dir, UUID.randomUUID().toString() + ".jpg")
+            FileOutputStream(file).use { fos ->
+                oriented.compress(Bitmap.CompressFormat.JPEG, quality, fos)
+            }
+            if (file.length() > 0L) {
+                return file.absolutePath
+            }
+            file.delete()
+            return null
+        } finally {
+            if (oriented != null && oriented !== scaled && oriented !== decoded) {
+                oriented.recycle()
+            }
+            if (scaled != null && scaled !== decoded) {
+                scaled.recycle()
+            }
+            decoded.recycle()
         }
-        val file = File(dir, UUID.randomUUID().toString() + ".jpg")
-        FileOutputStream(file).use { fos ->
-            target.compress(Bitmap.CompressFormat.JPEG, quality, fos)
+    }
+
+    private fun readExifOrientation(uri: Uri): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return ExifInterface.ORIENTATION_NORMAL
         }
-        if (target !== decoded) target.recycle()
-        decoded.recycle()
-        return if (file.length() > 0L) file.absolutePath else null
+        return try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Throwable) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+    }
+
+    private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            else -> return src
+        }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
     private fun decodeSampled(uri: Uri, maxSide: Int): Bitmap? {

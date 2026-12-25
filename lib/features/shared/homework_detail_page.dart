@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/motion.dart';
 import '../../core/rich_body.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
@@ -28,9 +29,9 @@ class HomeworkDetailPage extends StatefulWidget {
   /// 孩子端：点圆圈打勾，回调新的完成状态
   final ValueChanged<bool>? onToggleDone;
 
-  /// 家长端：右上角「编辑」。回调返回改完后的作业，详情页自己换新内容，
-  /// 不用退出再点一次（返回 null 表示没改或已删除，保持原样）。
-  final Future<Homework?> Function()? onEdit;
+  /// 家长端：右上角「编辑」。传入当前最新的作业并等待改完后的结果；
+  /// 返回 null 表示没改，返回 isDeleted 则详情页自动退回列表。
+  final Future<Homework?> Function(Homework current)? onEdit;
 
   final bool showDoneState;
 
@@ -53,6 +54,9 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
 
   @override
   void dispose() {
+    // 兜底停表：若非正常 Pop（例如被家长删除踢下线、整树重建），
+    // PopScope 不会触发，这里保证计时器绝不会卡死。stop() 本身幂等。
+    _stopTiming();
     super.dispose();
   }
 
@@ -93,12 +97,16 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
     widget.onToggleDone?.call(next);
   }
 
-  /// 进编辑页，回来把详情页内容换成最新的那条。
+  /// 进编辑页，回来把详情页内容换成最新的那条（若已删除则自动退出详情页）。
   Future<void> _edit() async {
     final handler = widget.onEdit;
     if (handler == null) return;
-    final fresh = await handler();
+    final fresh = await handler(_hw);
     if (!mounted || fresh == null) return;
+    if (fresh.isDeleted) {
+      Navigator.of(context).pop();
+      return;
+    }
     setState(() => _hw = fresh);
   }
 
@@ -222,7 +230,7 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
                 ),
               ),
               const Spacer(),
-              _donePill(_hw.isDone),
+              if (widget.showDoneState) _donePill(_hw.isDone),
             ],
           ),
           if (first.isNotEmpty) ...[
@@ -273,7 +281,7 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
     return '$base（待推送）';
   }
 
-  /// 正文第一行当标题用（去掉 [图N] 标记），太长就截断。
+  /// 正文第一行当标题用（去掉 [图N] 标记），按 Unicode runes 安全截断不拆 emoji。
   String _firstLine() {
     final text = plainText(_hw.content);
     final line = text.split('\n').firstWhere(
@@ -281,8 +289,9 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
           orElse: () => '',
         );
     final t = line.trim();
-    if (t.length <= 24) return t;
-    return '${t.substring(0, 24)}…';
+    final runes = t.runes.toList(growable: false);
+    if (runes.length <= 24) return t;
+    return '${String.fromCharCodes(runes.take(24))}…';
   }
 
   /// 底部完成区：孩子端最关键的动作，原来只藏在右上角一个 26dp 小圆里。
@@ -290,6 +299,7 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
   /// 打勾后按钮变成「已完成 · 撤销」的次要态，孩子能自己改回来。
   Widget _bottomAction() {
     final done = _hw.isDone;
+    final reduce = AppMotion.reduced(context);
     return Container(
       decoration: BoxDecoration(
         color: AppColors.card,
@@ -304,11 +314,13 @@ class _HomeworkDetailPageState extends State<HomeworkDetailPage> {
       child: SafeArea(
         top: false,
         child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 180),
-          transitionBuilder: (child, animation) => ScaleTransition(
-            scale: animation,
-            child: child,
-          ),
+          duration: reduce ? Duration.zero : const Duration(milliseconds: 180),
+          transitionBuilder: (child, animation) => reduce
+              ? child
+              : ScaleTransition(
+                  scale: animation,
+                  child: child,
+                ),
           child: done
               ? OutlinedButton.icon(
                   key: const ValueKey('done'),

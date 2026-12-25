@@ -185,204 +185,266 @@ class _SettingsPageState extends State<SettingsPage> {
     final state = AppStateScope.read(context);
     final nameCtrl = TextEditingController();
     var colorIndex = state.children.length % 6;
+    var busy = false;
+    String? error;
 
     final result = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('添加孩子'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                autofocus: true,
-                maxLength: 10,
-                decoration: const InputDecoration(
-                  labelText: '孩子的名字',
-                  hintText: '例如：小宇',
-                  counterText: '',
+        builder: (ctx, setLocal) {
+          Future<void> submit() async {
+            if (busy) return;
+            final name = nameCtrl.text.trim();
+            if (name.isEmpty) {
+              setLocal(() => error = '请输入孩子的名字');
+              return;
+            }
+            setLocal(() {
+              busy = true;
+              error = null;
+            });
+            try {
+              final exists = await _repo.childNameExists(
+                name,
+                familyId: state.family?.id,
+              );
+              if (exists) {
+                if (ctx.mounted) {
+                  setLocal(() {
+                    busy = false;
+                    error = '这个名字已经有了，换一个';
+                  });
+                }
+                return;
+              }
+              await state.addChild(name: name, colorIndex: colorIndex);
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (_) {
+              if (ctx.mounted) {
+                setLocal(() {
+                  busy = false;
+                  error = '保存失败，请重试';
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('添加孩子'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  autofocus: true,
+                  maxLength: 10,
+                  decoration: InputDecoration(
+                    labelText: '孩子的名字',
+                    hintText: '例如：小宇',
+                    counterText: '',
+                    errorText: error,
+                  ),
+                  onSubmitted: (_) => submit(),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '头像颜色',
-                style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 10,
-                children: [
-                  for (var i = 0; i < AppColors.childPalette.length; i++)
-                    GestureDetector(
-                      onTap: () => setLocal(() => colorIndex = i),
-                      child: Container(
-                        width: 30,
-                        height: 30,
-                        decoration: BoxDecoration(
-                          color: AppColors.childPalette[i],
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: colorIndex == i
-                                ? AppColors.textPrimary
-                                : Colors.transparent,
-                            width: 2,
+                const SizedBox(height: 12),
+                Text(
+                  '头像颜色',
+                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 10,
+                  children: [
+                    for (var i = 0; i < AppColors.childPalette.length; i++)
+                      GestureDetector(
+                        onTap: busy ? null : () => setLocal(() => colorIndex = i),
+                        child: Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: AppColors.childPalette[i],
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: colorIndex == i
+                                  ? AppColors.textPrimary
+                                  : Colors.transparent,
+                              width: 2,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '孩子在自己手机上输入这个名字就能进入。',
-                style: TextStyle(
-                  fontSize: 11,
-                  height: 1.5,
-                  color: AppColors.textTertiary,
+                  ],
                 ),
+                const SizedBox(height: 14),
+                Text(
+                  '孩子首次在自己手机上登录时，需要输入这个名字和 6 位家庭码。',
+                  style: TextStyle(
+                    fontSize: 11,
+                    height: 1.5,
+                    color: AppColors.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: busy ? null : () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(80, 40)),
+                onPressed: busy ? null : submit,
+                child: const Text('保存'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(minimumSize: const Size(80, 40)),
-              onPressed: () async {
-                final name = nameCtrl.text.trim();
-                if (name.isEmpty) return;
-                final exists = await _repo.childNameExists(name);
-                if (exists) {
-                  if (ctx.mounted) {
-                    ScaffoldMessenger.of(ctx).showSnackBar(
-                      const SnackBar(content: Text('这个名字已经有了，换一个')),
-                    );
-                  }
-                  return;
-                }
-                await state.addChild(name: name, colorIndex: colorIndex);
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              },
-              child: const Text('保存'),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
-    if (result == true) setState(() {});
+    nameCtrl.dispose();
+    if (result == true && mounted) setState(() {});
   }
 
   Future<void> _editChild(Child child) async {
     final state = AppStateScope.read(context);
     final nameCtrl = TextEditingController(text: child.name);
     var colorIndex = child.colorIndex;
+    var busy = false;
+    String? error;
 
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('编辑孩子'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                maxLength: 10,
-                decoration: const InputDecoration(
-                  labelText: '名字',
-                  counterText: '',
+        builder: (ctx, setLocal) {
+          Future<void> submit() async {
+            if (busy) return;
+            final name = nameCtrl.text.trim();
+            if (name.isEmpty) {
+              setLocal(() => error = '请输入名字');
+              return;
+            }
+            setLocal(() {
+              busy = true;
+              error = null;
+            });
+            try {
+              final exists = await _repo.childNameExists(
+                name,
+                exceptId: child.id,
+                familyId: state.family?.id,
+              );
+              if (exists) {
+                if (ctx.mounted) {
+                  setLocal(() {
+                    busy = false;
+                    error = '这个名字已经有了';
+                  });
+                }
+                return;
+              }
+              await state.updateChild(
+                child.copyWith(name: name, colorIndex: colorIndex),
+              );
+              if (ctx.mounted) Navigator.pop(ctx);
+            } catch (_) {
+              if (ctx.mounted) {
+                setLocal(() {
+                  busy = false;
+                  error = '保存失败，请重试';
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('编辑孩子'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  maxLength: 10,
+                  decoration: InputDecoration(
+                    labelText: '名字',
+                    counterText: '',
+                    errorText: error,
+                  ),
+                  onSubmitted: (_) => submit(),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                children: [
-                  for (var i = 0; i < AppColors.childPalette.length; i++)
-                    GestureDetector(
-                      onTap: () => setLocal(() => colorIndex = i),
-                      child: Container(
-                        width: 30,
-                        height: 30,
-                        decoration: BoxDecoration(
-                          color: AppColors.childPalette[i],
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: colorIndex == i
-                                ? AppColors.textPrimary
-                                : Colors.transparent,
-                            width: 2,
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  children: [
+                    for (var i = 0; i < AppColors.childPalette.length; i++)
+                      GestureDetector(
+                        onTap: busy ? null : () => setLocal(() => colorIndex = i),
+                        child: Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: AppColors.childPalette[i],
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: colorIndex == i
+                                  ? AppColors.textPrimary
+                                  : Colors.transparent,
+                              width: 2,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final ok = await showDialog<bool>(
+                          context: ctx,
+                          builder: (c2) => AlertDialog(
+                            title: const Text('删除这个孩子？'),
+                            content: const Text('他名下的作业记录会一起删掉。'),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(c2, false),
+                                child: const Text('取消'),
+                              ),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: AppColors.danger,
+                                  minimumSize: const Size(80, 40),
+                                ),
+                                onPressed: () => Navigator.pop(c2, true),
+                                child: const Text('删除'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (ok == true) {
+                          setLocal(() => busy = true);
+                          await state.removeChild(child.id);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                        }
+                      },
+                child: Text('删除', style: TextStyle(color: AppColors.danger)),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(80, 40)),
+                onPressed: busy ? null : submit,
+                child: const Text('保存'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                final ok = await showDialog<bool>(
-                  context: ctx,
-                  builder: (c2) => AlertDialog(
-                    title: const Text('删除这个孩子？'),
-                    content: const Text('他名下的作业记录会一起删掉。'),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(c2, false),
-                        child: const Text('取消'),
-                      ),
-                      FilledButton(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: AppColors.danger,
-                          minimumSize: const Size(80, 40),
-                        ),
-                        onPressed: () => Navigator.pop(c2, true),
-                        child: const Text('删除'),
-                      ),
-                    ],
-                  ),
-                );
-                if (ok == true) {
-                  await state.removeChild(child.id);
-                  if (ctx.mounted) Navigator.pop(ctx);
-                }
-              },
-              child: Text('删除',
-                  style: TextStyle(color: AppColors.danger)),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(minimumSize: const Size(80, 40)),
-              onPressed: () async {
-                final name = nameCtrl.text.trim();
-                if (name.isEmpty) return;
-                final exists =
-                    await _repo.childNameExists(name, exceptId: child.id);
-                if (exists) {
-                  if (ctx.mounted) {
-                    ScaffoldMessenger.of(ctx).showSnackBar(
-                      const SnackBar(content: Text('这个名字已经有了')),
-                    );
-                  }
-                  return;
-                }
-                await state.updateChild(
-                  child.copyWith(name: name, colorIndex: colorIndex),
-                );
-                if (ctx.mounted) Navigator.pop(ctx);
-              },
-              child: const Text('保存'),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
-    setState(() {});
+    nameCtrl.dispose();
+    if (mounted) setState(() {});
   }
 
   Future<void> _copyCode(String code) async {
@@ -397,163 +459,181 @@ class _SettingsPageState extends State<SettingsPage> {
     final state = AppStateScope.of(context);
     final family = state.family;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
-      children: [
-        _sectionCard(
-          title: '家庭',
-          children: [
-            _row('家庭名称', family?.name ?? '未创建'),
-            const Divider(height: 24),
-            Row(
+    return SafeArea(
+      top: widget.device == DeviceType.expanded,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+        children: [
+          ReadingWidth(
+            maxWidth: 640,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(
-                  width: 80,
-                  child: Text('家庭码',
+                _sectionCard(
+                  title: '家庭',
+                  children: [
+                    _row('家庭名称', family?.name ?? '未创建'),
+                    const Divider(height: 24),
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 80,
+                          child: Text('家庭码',
+                              style: TextStyle(
+                                  fontSize: 13,
+                                  color: AppColors.textSecondary)),
+                        ),
+                        Expanded(
+                          child: Text(
+                            family?.code ?? '—',
+                            style: TextStyle(
+                              fontSize: 18,
+                              letterSpacing: 4,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.seed,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: family == null
+                              ? null
+                              : () => _copyCode(family.code),
+                          icon: const Icon(Icons.copy_rounded, size: 18),
+                          tooltip: '复制',
+                        ),
+                      ],
+                    ),
+                    Text(
+                      '孩子首次登录或家长换设备接入时，需要输入这串 6 位家庭码。',
                       style: TextStyle(
-                          fontSize: 13, color: AppColors.textSecondary)),
+                          fontSize: 11, color: AppColors.textTertiary),
+                    ),
+                  ],
                 ),
-                Expanded(
-                  child: Text(
-                    family?.code ?? '—',
-                    style: TextStyle(
-                      fontSize: 18,
-                      letterSpacing: 4,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.seed,
+                const SizedBox(height: 14),
+                _sectionCard(
+                  title: '孩子',
+                  trailing: TextButton.icon(
+                    onPressed: _addChild,
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('添加'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      textStyle: const TextStyle(fontSize: 13),
                     ),
                   ),
+                  children: [
+                    if (state.children.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          '还没有添加孩子，先加一个才能布置作业',
+                          style: TextStyle(
+                              fontSize: 12, color: AppColors.textTertiary),
+                        ),
+                      )
+                    else
+                      for (final c in state.children)
+                        InkWell(
+                          onTap: () => _editChild(c),
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Row(
+                              children: [
+                                ChildAvatar(child: c, size: 34),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(c.name,
+                                      style: const TextStyle(fontSize: 14)),
+                                ),
+                                Icon(Icons.chevron_right,
+                                    size: 18, color: AppColors.textTertiary),
+                              ],
+                            ),
+                          ),
+                        ),
+                  ],
                 ),
-                IconButton(
-                  onPressed:
-                      family == null ? null : () => _copyCode(family.code),
-                  icon: const Icon(Icons.copy_rounded, size: 18),
-                  tooltip: '复制',
+                const SizedBox(height: 14),
+                _sectionCard(
+                  title: '外观',
+                  children: [
+                    _themeModeSelector(state),
+                    const SizedBox(height: 8),
+                    Text(
+                      state.themeMode == AppThemeMode.system
+                          ? '跟随系统的深色模式自动切换'
+                          : '固定使用${state.themeMode.label}，不随系统变化',
+                      style: TextStyle(
+                          fontSize: 11, color: AppColors.textTertiary),
+                    ),
+                  ],
                 ),
+                const SizedBox(height: 14),
+                // 同步状态只在「有东西没传上去」或「传失败了」时出现一条，
+                // 正常时完全不占位。同步本身是自动的，不需要用户点按钮。
+                _syncNotice(state),
+                _sectionCard(
+                  title: '身份',
+                  children: [
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: state.activeChild == null
+                            ? null
+                            : () => state.switchToChildView(),
+                        icon: const Icon(Icons.swap_horiz, size: 18),
+                        label: const Text('预览孩子的界面'),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 44),
+                          foregroundColor: AppColors.textPrimary,
+                          side: BorderSide(color: AppColors.border),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: TextButton(
+                        onPressed: () async {
+                          final ok = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('重新开始？'),
+                              content: const Text('会清空本机的家庭和作业记录，不能撤销。'),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: const Text('取消'),
+                                ),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: AppColors.danger,
+                                    minimumSize: const Size(80, 40),
+                                  ),
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  child: const Text('清空'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (ok == true) await state.resetAll();
+                        },
+                        child: Text('清空本机数据',
+                            style: TextStyle(
+                                color: AppColors.danger, fontSize: 13)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                _updateSection(),
               ],
             ),
-            Text(
-              '家里两个孩子重名时，孩子端会要求补这串码。',
-              style: TextStyle(fontSize: 11, color: AppColors.textTertiary),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _sectionCard(
-          title: '孩子',
-          trailing: TextButton.icon(
-            onPressed: _addChild,
-            icon: const Icon(Icons.add, size: 16),
-            label: const Text('添加'),
-            style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              textStyle: const TextStyle(fontSize: 13),
-            ),
           ),
-          children: [
-            if (state.children.isEmpty)
-              Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  '还没有添加孩子，先加一个才能布置作业',
-                  style:
-                      TextStyle(fontSize: 12, color: AppColors.textTertiary),
-                ),
-              )
-            else
-              for (final c in state.children)
-                InkWell(
-                  onTap: () => _editChild(c),
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Row(
-                      children: [
-                        ChildAvatar(child: c, size: 34),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(c.name,
-                              style: const TextStyle(fontSize: 14)),
-                        ),
-                        Icon(Icons.chevron_right,
-                            size: 18, color: AppColors.textTertiary),
-                      ],
-                    ),
-                  ),
-                ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _sectionCard(
-          title: '外观',
-          children: [
-            _themeModeSelector(state),
-            const SizedBox(height: 8),
-            Text(
-              state.themeMode == AppThemeMode.system
-                  ? '跟随系统的深色模式自动切换'
-                  : '固定使用${state.themeMode.label}，不随系统变化',
-              style: TextStyle(fontSize: 11, color: AppColors.textTertiary),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        // 同步状态只在「有东西没传上去」或「传失败了」时出现一条，
-        // 正常时完全不占位。同步本身是自动的，不需要用户点按钮。
-        _syncNotice(state),
-        _sectionCard(
-          title: '身份',
-          children: [
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: () => state.switchToChildView(),
-                icon: const Icon(Icons.swap_horiz, size: 18),
-                label: const Text('切换为孩子的界面'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 44),
-                  foregroundColor: AppColors.textPrimary,
-                  side: BorderSide(color: AppColors.border),
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              child: TextButton(
-                onPressed: () async {
-                  final ok = await showDialog<bool>(
-                    context: context,
-                    builder: (ctx) => AlertDialog(
-                      title: const Text('重新开始？'),
-                      content: const Text('会清空本机的家庭和作业记录，不能撤销。'),
-                      actions: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx, false),
-                          child: const Text('取消'),
-                        ),
-                        FilledButton(
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.danger,
-                            minimumSize: const Size(80, 40),
-                          ),
-                          onPressed: () => Navigator.pop(ctx, true),
-                          child: const Text('清空'),
-                        ),
-                      ],
-                    ),
-                  );
-                  if (ok == true) await state.resetAll();
-                },
-                child: Text('清空本机数据',
-                    style: TextStyle(color: AppColors.danger, fontSize: 13)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        _updateSection(),
-      ],
+        ],
+      ),
     );
   }
 

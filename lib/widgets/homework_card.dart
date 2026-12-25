@@ -46,6 +46,15 @@ class HomeworkCard extends StatefulWidget {
 
 class _HomeworkCardState extends State<HomeworkCard> {
   bool _pressed = false;
+  late String _previewText = richPreviewText(widget.homework.content);
+
+  @override
+  void didUpdateWidget(covariant HomeworkCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.homework.content != widget.homework.content) {
+      _previewText = richPreviewText(widget.homework.content);
+    }
+  }
 
   void _setPressed(bool value) {
     if (_pressed == value) return;
@@ -138,8 +147,8 @@ class _HomeworkCardState extends State<HomeworkCard> {
                         decorationColor: AppColors.textDisabled,
                       ),
                       child: Text(
-                        // 卡片只是摘要：去掉 [图N] 标记，图片另行折叠展示
-                        richPreviewText(homework.content),
+                        // 卡片只是摘要：去掉 [图N] 标记，图片另行折叠展示（按内容缓存避免按下重算正则）
+                        _previewText,
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
                       ),

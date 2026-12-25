@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,14 @@ import '../data/cloud/cloud_api.dart';
 import '../data/cloud/cloud_config.dart';
 import '../models/models.dart';
 import 'video_player_page.dart';
+
+/// 正在下载的附件 key 集合，供卡片展示局部加载状态、避免用户连点重复下载。
+final ValueNotifier<Set<String>> _downloadingAttachmentKeys =
+    ValueNotifier<Set<String>>(const {});
+
+/// 附件下载在途去重，同一附件并发点击共享一次下载，杜绝写文件竞态。
+final Map<String, Future<String?>> _attachmentInflight = {};
+bool _attachmentPruned = false;
 
 /// 附件卡片：文件（PDF / DOCX）与链接两种形态。
 ///
@@ -111,13 +120,35 @@ class AttachmentCard extends StatelessWidget {
           ),
         ),
         const SizedBox(width: AppSpace.xs),
-        Icon(
-          attachment.isVideo
-              ? Icons.play_arrow_rounded
-              : Icons.open_in_new_rounded,
-          size: attachment.isVideo ? 19 : 15,
-          color: attachment.isVideo ? accent : AppColors.textTertiary,
-        ),
+        if (attachment.isVideo || attachment.key.isEmpty)
+          Icon(
+            attachment.isVideo
+                ? Icons.play_arrow_rounded
+                : Icons.open_in_new_rounded,
+            size: attachment.isVideo ? 19 : 15,
+            color: attachment.isVideo ? accent : AppColors.textTertiary,
+          )
+        else
+          ValueListenableBuilder<Set<String>>(
+            valueListenable: _downloadingAttachmentKeys,
+            builder: (_, active, __) {
+              if (active.contains(attachment.key)) {
+                return SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: accent,
+                  ),
+                );
+              }
+              return Icon(
+                Icons.open_in_new_rounded,
+                size: 15,
+                color: AppColors.textTertiary,
+              );
+            },
+          ),
       ],
     );
   }
@@ -125,6 +156,8 @@ class AttachmentCard extends StatelessWidget {
   /// 链接：左标题/描述/站点 + 右侧缩略图。
   Widget _buildLink(BuildContext context) {
     final thumb = dense ? 44.0 : 52.0;
+    final decodeW =
+        (thumb * MediaQuery.devicePixelRatioOf(context)).round().clamp(64, 512);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -189,6 +222,7 @@ class AttachmentCard extends StatelessWidget {
               attachment.image,
               width: thumb,
               height: thumb,
+              cacheWidth: decodeW,
               fit: BoxFit.cover,
               // 外站图随时可能挂：加载失败就退回一个中性占位，
               // 不能让一片"破图"留在作业正文里
@@ -280,9 +314,11 @@ Future<void> openAttachment(BuildContext context, Attachment a) async {
 
   // 视频走应用内流式播放（不先把上百 MB 整包下到临时目录再唤起第三方）
   if (a.isVideo) {
-    final hasLocal = a.localPath.isNotEmpty && File(a.localPath).existsSync();
+    final hasLocal = a.localPath.isNotEmpty && await File(a.localPath).exists();
     if (!hasLocal && a.key.isEmpty) {
-      _toast(context, '这个视频还没同步到云端，等联网后再试');
+      if (context.mounted) {
+        _toast(context, '这个视频还没同步到云端，等联网后再试');
+      }
       return;
     }
     if (!context.mounted) return;
@@ -292,13 +328,20 @@ Future<void> openAttachment(BuildContext context, Attachment a) async {
     return;
   }
 
+  // 同一个附件正在下载时忽略连点，避免重复唤起外部应用
+  if (a.key.isNotEmpty && _attachmentInflight.containsKey(a.key)) {
+    return;
+  }
+
   // 文档走「先下到本地，再交给系统应用」。
   //
   // 原来直接把这个地址丢给浏览器：X浏览器这类国产浏览器一律当下载处理，
   // 还要用户再点一次「确定」，下下来的文件名是 att-xxxx（没有扩展名），
   // 孩子那边基本等于打不开。自己在 App 里下完再 open 才可控。
-  final needDownload = a.localPath.isEmpty || !File(a.localPath).existsSync();
-  if (needDownload && a.key.isNotEmpty) _toast(context, '正在下载…');
+  final hasLocal = a.localPath.isNotEmpty && await File(a.localPath).exists();
+  if (!hasLocal && a.key.isNotEmpty && context.mounted) {
+    _toast(context, '正在下载…');
+  }
   final local = await _localCopyOf(a);
   if (local != null) {
     final r = await OpenFilex.open(local);
@@ -311,13 +354,15 @@ Future<void> openAttachment(BuildContext context, Attachment a) async {
 
   // 本地拿不到（没同步过 / 网络失败）就退回浏览器，至少给条活路
   if (a.key.isEmpty) {
-    _toast(context, '这个附件还没同步到云端，等联网后再试');
+    if (context.mounted) {
+      _toast(context, '这个附件还没同步到云端，等联网后再试');
+    }
     return;
   }
   var ok = false;
   try {
     ok = await launchUrl(
-      Uri.parse(CloudConfig.imageUrl(a.key)),
+      Uri.parse(CloudConfig.mediaUrl(a.key)),
       mode: LaunchMode.externalApplication,
     );
   } catch (_) {
@@ -329,33 +374,123 @@ Future<void> openAttachment(BuildContext context, Attachment a) async {
 /// 拿到附件在本机的副本；拿不到返回 null。
 ///
 /// 家长端自己发的附件本来就在本机（localPath），直接用它；
-/// 孩子端只有云端 key，第一次点需要下载，之后命中缓存。
+/// 孩子端只有云端 key，按 `cacheScope / keyHash / 原始文件名` 分目录存储：
+/// 既保留人类可读文件名与扩展名（供系统应用识别），又杜绝不同作业同名文件互相覆盖。
 Future<String?> _localCopyOf(Attachment a) async {
-  if (a.localPath.isNotEmpty && File(a.localPath).existsSync()) {
+  if (a.localPath.isNotEmpty && await File(a.localPath).exists()) {
     return a.localPath;
   }
   if (a.key.isEmpty) return null;
 
-  try {
-    final dir = Directory(p.join((await getTemporaryDirectory()).path, 'att'));
-    if (!dir.existsSync()) dir.createSync(recursive: true);
+  final existing = _attachmentInflight[a.key];
+  if (existing != null) return existing;
 
-    // 用原始文件名存：系统靠扩展名决定交给哪个应用，
-    // 也会把它显示在「最近文件」里，att-xxxx 那种名字孩子看不懂。
+  final fut = _downloadAttachmentCopy(a);
+  _attachmentInflight[a.key] = fut;
+  _downloadingAttachmentKeys.value = {
+    ..._downloadingAttachmentKeys.value,
+    a.key,
+  };
+  try {
+    return await fut;
+  } finally {
+    _attachmentInflight.remove(a.key);
+    final next = {..._downloadingAttachmentKeys.value}..remove(a.key);
+    _downloadingAttachmentKeys.value = next;
+  }
+}
+
+Future<String?> _downloadAttachmentCopy(Attachment a) async {
+  try {
+    final root = Directory(
+      p.join(
+        (await getTemporaryDirectory()).path,
+        'att',
+        CloudConfig.cacheScope,
+      ),
+    );
+    if (!await root.exists()) await root.create(recursive: true);
+    if (!_attachmentPruned) {
+      _attachmentPruned = true;
+      unawaited(_pruneAttachmentCache(root));
+    }
+
+    final slotDir = Directory(p.join(root.path, _keySlotHash(a.key)));
+    if (!await slotDir.exists()) await slotDir.create(recursive: true);
+
     var name = a.name.trim().isEmpty ? p.basename(a.key) : a.name.trim();
+    name = _sanitizeFilename(name);
     final keyExt = p.extension(a.key);
     if (p.extension(name).isEmpty && keyExt.isNotEmpty) name = '$name$keyExt';
-    final target = File(p.join(dir.path, name.replaceAll('/', '_')));
+    final target = File(p.join(slotDir.path, name));
 
-    if (target.existsSync() && (a.size <= 0 || target.lengthSync() == a.size)) {
-      return target.path;
+    if (await target.exists()) {
+      final len = await target.length();
+      if (len > 0 && (a.size <= 0 || len == a.size)) {
+        return target.path;
+      }
     }
-    final bytes = await CloudApi.instance.downloadImage(a.key);
-    await target.writeAsBytes(bytes, flush: true);
+
+    final bytes = await CloudApi.instance.downloadImage(
+      a.key,
+      timeout: const Duration(minutes: 2),
+    );
+    if (bytes.isEmpty) return null;
+    // 原子落盘：先写 .part 再改名，防止中途退出留下半截损坏文档
+    final tmp = File('${target.path}.part');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(target.path);
     return target.path;
   } catch (_) {
     return null;
   }
+}
+
+String _sanitizeFilename(String raw) {
+  final stripped = raw
+      .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F]'), '_')
+      .replaceAll('..', '_')
+      .trim();
+  return stripped.isEmpty ? 'attachment' : stripped;
+}
+
+String _keySlotHash(String key) {
+  var hash = 0x811c9dc5;
+  for (final code in key.codeUnits) {
+    hash ^= code;
+    hash = (hash * 0x01000193) & 0xFFFFFFFF;
+  }
+  return hash.toRadixString(16).padLeft(8, '0');
+}
+
+/// 异步清理 60 天以上或超出 200MB 的历史附件缓存。
+Future<void> _pruneAttachmentCache(Directory root) async {
+  const maxBytes = 200 * 1024 * 1024;
+  const maxAgeDays = 60;
+  try {
+    final now = DateTime.now();
+    final entries = <(File, FileStat)>[];
+    var total = 0;
+    await for (final entity in root.list(recursive: true)) {
+      if (entity is! File) continue;
+      if (entity.path.endsWith('.part')) {
+        unawaited(entity.delete().catchError((Object _) => entity));
+        continue;
+      }
+      final stat = await entity.stat();
+      entries.add((entity, stat));
+      total += stat.size;
+    }
+    entries.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+    for (final e in entries) {
+      final tooOld = now.difference(e.$2.modified).inDays > maxAgeDays;
+      if (!tooOld && total <= maxBytes) break;
+      total -= e.$2.size;
+      try {
+        await e.$1.delete();
+      } catch (_) {}
+    }
+  } catch (_) {}
 }
 
 void _toast(BuildContext context, String msg) {

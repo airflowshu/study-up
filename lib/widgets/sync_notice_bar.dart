@@ -14,10 +14,14 @@ import '../state/app_state.dart';
 /// 一切正常时高度只等于状态栏，配合上层 `MediaQuery.removePadding(removeTop: true)`，
 /// 保证「有提示」和「没提示」两种状态下页面布局都不跳动。
 class SyncNoticeBar extends StatelessWidget {
-  const SyncNoticeBar({super.key});
+  const SyncNoticeBar({super.key, this.hidden = false});
+
+  /// 全屏沉浸媒体页（看图 / 视频）打开时设为 true，彻底收起不占位。
+  final bool hidden;
 
   @override
   Widget build(BuildContext context) {
+    if (hidden) return const SizedBox.shrink();
     final state = AppStateScope.of(context);
     // 除了 AppState（网络状态），还要监听同步器：孩子端某些路径是直接调
     // SyncService.syncAll 的，不会经过 AppState.notifyListeners。
@@ -25,7 +29,8 @@ class SyncNoticeBar extends StatelessWidget {
       animation: SyncService.instance,
       builder: (ctx, _) {
         final notice = state.syncNotice;
-        final top = MediaQuery.of(ctx).padding.top;
+        // 只订阅 padding.top，避免软键盘弹起时 60fps 跟着 viewInsets 重建
+        final top = MediaQuery.paddingOf(ctx).top;
         if (notice == null) {
           // 没有提示时只让出状态栏高度，底色由外层 Column 铺（见 app.dart）
           return SizedBox(height: top);
@@ -33,6 +38,7 @@ class SyncNoticeBar extends StatelessWidget {
 
         final offline = notice.kind == SyncNoticeKind.offline;
         final authLost = notice.kind == SyncNoticeKind.authLost;
+        final syncing = SyncService.instance.phase == SyncPhase.syncing;
         final bg = offline ? AppColors.warningSoft : AppColors.dangerSoft;
         final fg = offline ? AppColors.warningInk : AppColors.dangerInk;
 
@@ -45,8 +51,8 @@ class SyncNoticeBar extends StatelessWidget {
             Material(
               color: bg,
               child: InkWell(
-                // 离线时不给重试入口：网都没有，点什么都是白点
-                onTap: offline
+                // 离线或同步进行中不重复响应点击
+                onTap: (offline || syncing)
                     ? null
                     // 登录失效走 force：用户明确点了，就别再被静默续期的退避挡住
                     : () => state.syncNow(forceRelogin: authLost),
@@ -78,7 +84,9 @@ class SyncNoticeBar extends StatelessWidget {
                       if (!offline) ...[
                         const SizedBox(width: 8),
                         Text(
-                          authLost ? '重新登录' : '重试',
+                          syncing
+                              ? '同步中…'
+                              : (authLost ? '重新登录' : '重试'),
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
