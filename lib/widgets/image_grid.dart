@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show Drag;
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart' show FrictionSimulation;
+import 'package:flutter/services.dart' show HapticFeedback, SystemUiOverlayStyle;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/breakpoints.dart';
+import '../core/motion.dart';
 import '../core/theme.dart';
 import '../data/cloud/cloud_api.dart';
 import '../data/cloud/cloud_config.dart';
@@ -27,6 +32,11 @@ class CloudImageCache {
   CloudImageCache._();
 
   static Directory? _dir;
+  static Future<Directory>? _dirFuture;
+
+  /// 已落盘文件的内存索引：`key -> File`，让 [peek] 纯内存 O(1) 命中，
+  /// 彻底避免在滚动 / initState 的 UI 线程上反复跑 `existsSync` / `lengthSync`。
+  static final Map<String, File> _memIndex = {};
 
   /// 同一张图被多个 Widget 同时请求时只发一次网络请求。
   static final Map<String, Future<File?>> _inflight = {};
@@ -35,16 +45,24 @@ class CloudImageCache {
   static const int _maxBytes = 200 * 1024 * 1024;
   static const int _maxAgeDays = 60;
 
-  static Future<Directory> _ensureDir() async {
+  static Future<Directory> _ensureDir() {
     final cached = _dir;
-    if (cached != null) return cached;
+    if (cached != null) return Future<Directory>.value(cached);
+    final inFlight = _dirFuture;
+    if (inFlight != null) return inFlight;
+    final fut = _initDir().whenComplete(() => _dirFuture = null);
+    _dirFuture = fut;
+    return fut;
+  }
+
+  static Future<Directory> _initDir() async {
     final tmp = await getTemporaryDirectory();
     // 按服务器指纹分目录：换过服务器时，同一个 cloud key 不应该命中旧图。
     // 只按 key 命名的话，key 形态又恰好一致（都是 UUID），就会显示出上一台服务器的内容。
     final d = Directory('${tmp.path}/cloud_images/${CloudConfig.cacheScope}');
-    if (!d.existsSync()) d.createSync(recursive: true);
+    if (!await d.exists()) await d.create(recursive: true);
     _dir = d;
-    _prune(d);
+    unawaited(_pruneAndIndex(d));
     return d;
   }
 
@@ -55,25 +73,37 @@ class CloudImageCache {
   static File _fileFor(Directory d, String key) =>
       File('${d.path}/${_fileName(key)}');
 
-  /// 已经缓存的直接给，没有返回 null（不触发下载）。
-  static File? peek(String key) {
-    final d = _dir;
-    if (d == null) return null;
-    final f = _fileFor(d, key);
-    if (f.existsSync() && f.lengthSync() > 0) return f;
-    return null;
+  /// 已经缓存的直接给，没有返回 null（不触发下载，不做同步磁盘 IO）。
+  static File? peek(String key) => _memIndex[_fileName(key)];
+
+  /// 清理损坏的缓存文件，允许下次重新拉取。
+  static Future<void> evict(String key) async {
+    final name = _fileName(key);
+    final removed = _memIndex.remove(name);
+    final file = removed ?? (_dir == null ? null : _fileFor(_dir!, key));
+    if (file == null) return;
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
 
   /// 拿缓存文件，没有就下载。下载失败返回 null，由调用方回退到直接走网络。
   static Future<File?> get(String key) async {
+    final name = _fileName(key);
+    final mem = _memIndex[name];
+    if (mem != null) return mem;
+
     final d = await _ensureDir();
     final existing = _fileFor(d, key);
-    if (existing.existsSync() && existing.lengthSync() > 0) return existing;
+    if (await existing.exists() && await existing.length() > 0) {
+      _memIndex[name] = existing;
+      return existing;
+    }
 
     final running = _inflight[key];
     if (running != null) return running;
 
-    final fut = _download(key, existing);
+    final fut = _download(key, name, existing);
     _inflight[key] = fut;
     try {
       return await fut;
@@ -82,7 +112,7 @@ class CloudImageCache {
     }
   }
 
-  static Future<File?> _download(String key, File target) async {
+  static Future<File?> _download(String key, String name, File target) async {
     try {
       // 走 CloudApi 而不是裸 http.get：复用它的超时、错误归一和流量记账。
       // 图片是流量最大的一块，绕过它会让设置页的数字明显偏小。
@@ -92,34 +122,46 @@ class CloudImageCache {
       final tmp = File('${target.path}.part');
       await tmp.writeAsBytes(bytes, flush: true);
       await tmp.rename(target.path);
+      _memIndex[name] = target;
       return target;
     } catch (_) {
       return null;
     }
   }
 
-  /// 按「超 60 天」和「超 200MB」双重条件清理，只在启动后第一次用时跑一遍。
-  static void _prune(Directory d) {
+  /// 异步建内存索引并按「超 60 天」和「超 200MB」双重条件清理，只在启动后首次访问时跑一遍。
+  static Future<void> _pruneAndIndex(Directory d) async {
     try {
       final now = DateTime.now();
-      final entries = d
-          .listSync()
-          .whereType<File>()
-          .map((f) => (f, f.statSync()))
-          .toList();
+      final entries = <(File, FileStat, String)>[];
       var total = 0;
-      for (final e in entries) {
-        total += e.$2.size;
+      await for (final entity in d.list()) {
+        if (entity is! File) continue;
+        final base = entity.path.split(Platform.pathSeparator).last;
+        if (base.endsWith('.part')) {
+          unawaited(entity.delete().catchError((Object _) => entity));
+          continue;
+        }
+        final stat = await entity.stat();
+        if (stat.size <= 0) {
+          unawaited(entity.delete().catchError((Object _) => entity));
+          continue;
+        }
+        entries.add((entity, stat, base));
+        total += stat.size;
       }
       // 按修改时间从旧到新
       entries.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
       for (final e in entries) {
-        final tooOld =
-            now.difference(e.$2.modified).inDays > _maxAgeDays;
-        if (!tooOld && total <= _maxBytes) break;
+        final tooOld = now.difference(e.$2.modified).inDays > _maxAgeDays;
+        if (!tooOld && total <= _maxBytes) {
+          _memIndex[e.$3] = e.$1;
+          continue;
+        }
         total -= e.$2.size;
+        _memIndex.remove(e.$3);
         try {
-          e.$1.deleteSync();
+          await e.$1.delete();
         } catch (_) {
           // 单个文件删不掉不影响其它
         }
@@ -152,22 +194,49 @@ class CachedCloudImage extends StatefulWidget {
 class _CachedCloudImageState extends State<CachedCloudImage> {
   File? _file;
   bool _failed = false;
+  bool _evictedOnce = false;
 
   @override
   void initState() {
     super.initState();
-    // 命中缓存时同步取出，首帧就能画出来，不闪一下占位
+    // 命中内存索引时同步取出，首帧就能画出来，不闪一下占位
     _file = CloudImageCache.peek(widget.cloudKey);
     if (_file == null) _load();
   }
 
+  @override
+  void didUpdateWidget(covariant CachedCloudImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.cloudKey != widget.cloudKey) {
+      _evictedOnce = false;
+      _failed = false;
+      _file = CloudImageCache.peek(widget.cloudKey);
+      if (_file == null) _load();
+    }
+  }
+
   Future<void> _load() async {
-    final f = await CloudImageCache.get(widget.cloudKey);
-    if (!mounted) return;
+    final key = widget.cloudKey;
+    final f = await CloudImageCache.get(key);
+    if (!mounted || widget.cloudKey != key) return;
     setState(() {
       _file = f;
       _failed = f == null;
     });
+  }
+
+  void _handleDecodeError() {
+    if (_evictedOnce) return;
+    _evictedOnce = true;
+    final key = widget.cloudKey;
+    unawaited(CloudImageCache.evict(key).then((_) {
+      if (!mounted || widget.cloudKey != key) return;
+      setState(() {
+        _file = null;
+        _failed = false;
+      });
+      _load();
+    }));
   }
 
   Widget _placeholder() => Container(
@@ -188,34 +257,57 @@ class _CachedCloudImageState extends State<CachedCloudImage> {
         f,
         fit: widget.fit,
         cacheWidth: widget.thumbWidth,
-        errorBuilder: (_, __, ___) =>
-            widget.fallback?.call() ??
-            Icon(Icons.broken_image_outlined,
-                size: 18, color: AppColors.textTertiary),
+        errorBuilder: (_, __, ___) {
+          _handleDecodeError();
+          return widget.fallback?.call() ??
+              Icon(Icons.broken_image_outlined,
+                  size: 18, color: AppColors.textTertiary);
+        },
       );
     }
     if (_failed) {
-      return widget.fallback?.call() ??
-          Container(
-            color: AppColors.surface3,
-            alignment: Alignment.center,
-            child: Icon(Icons.broken_image_outlined,
-                size: 18, color: AppColors.textTertiary),
-          );
+      if (widget.fallback != null) return widget.fallback!();
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          setState(() => _failed = false);
+          _load();
+        },
+        child: Container(
+          color: AppColors.surface3,
+          alignment: Alignment.center,
+          child: Icon(Icons.refresh_rounded,
+              size: 18, color: AppColors.textTertiary),
+        ),
+      );
     }
     return _placeholder();
   }
 }
 
+/// 同步尝试取一张图的 ImageProvider（本地文件或已落盘的云端缓存）。
+/// 全屏看图打开和翻页时先走同步路径：命中内存/磁盘缓存即可在首帧出图，
+/// 避免每次切图先闪一下黑屏转圈。
+ImageProvider? peekImageProviderOf(String ref) {
+  if (ref.isEmpty) return null;
+  if (isCloudRef(ref)) {
+    final f = CloudImageCache.peek(cloudKeyOf(ref));
+    return f == null ? null : FileImage(f);
+  }
+  final f = File(ref);
+  return f.existsSync() ? FileImage(f) : null;
+}
+
 /// 取一张图对应的 ImageProvider（云端 ref 先落到磁盘缓存）。
 /// 看图页面要靠它拿到图片原始宽高，才能算「双击后填满宽度」的缩放比例。
 Future<ImageProvider?> imageProviderOf(String ref) async {
+  if (ref.isEmpty) return null;
   if (isCloudRef(ref)) {
     final f = await CloudImageCache.get(cloudKeyOf(ref));
     return f == null ? null : FileImage(f);
   }
   final f = File(ref);
-  return f.existsSync() ? FileImage(f) : null;
+  return await f.exists() ? FileImage(f) : null;
 }
 
 /// 按引用渲染图片：本地走文件，云端走向磁盘缓存的网络图。
@@ -235,8 +327,11 @@ Widget buildImageRef(
             size: 18, color: AppColors.textTertiary),
       );
 
+  if (ref.isEmpty) return fallback();
+
   if (isCloudRef(ref)) {
     return CachedCloudImage(
+      key: ValueKey(ref),
       cloudKey: cloudKeyOf(ref),
       fit: fit,
       thumbWidth: thumbWidth,
@@ -244,10 +339,11 @@ Widget buildImageRef(
     );
   }
 
-  final file = File(ref);
-  if (!file.existsSync()) return fallback();
+  // 不在 build() 里跑同步 File.existsSync()：交给 Image.file 异步读取，
+  // 缺失时由 errorBuilder 兜底，消除列表滚动与打字期间的主线程磁盘 IO。
   return Image.file(
-    file,
+    File(ref),
+    key: ValueKey(ref),
     fit: fit,
     cacheWidth: thumbWidth,
     errorBuilder: (_, __, ___) => fallback(),
@@ -263,6 +359,8 @@ class ImageGrid extends StatelessWidget {
     this.spacing = 6,
     this.trailing,
     this.onRemove,
+    this.imageNumbers,
+    this.onTapImage,
   });
 
   final List<String> images;
@@ -275,30 +373,46 @@ class ImageGrid extends StatelessWidget {
   /// 给了就在每张图右上角画「×」，只在编辑态传。
   final void Function(int index)? onRemove;
 
+  /// 可选：每张图对应的全局 1-based 序号（富文本分段多图时保持 `[图N]` 编号一致）。
+  final List<int>? imageNumbers;
+
+  /// 可选：自定义点图回调（如打开包含整条作业全部图片的完整画廊）。
+  final void Function(int index)? onTapImage;
+
   @override
   Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final cols = imageColumnsFor(constraints.maxWidth).clamp(2, maxColumns);
         final total = images.length + (trailing != null ? 1 : 0);
         if (total == 0) return const SizedBox.shrink();
+        final tileSize =
+            (constraints.maxWidth - spacing * (cols - 1)) / cols;
         return Wrap(
           spacing: spacing,
           runSpacing: spacing,
           children: [
             for (var i = 0; i < images.length; i++)
               _Thumb(
+                key: ValueKey('$i:${images[i]}'),
                 path: images[i],
-                size: (constraints.maxWidth - spacing * (cols - 1)) / cols,
-                badge: (i + 1).toString(),
-                onTap: () => _openPreview(context, i),
+                size: tileSize,
+                dpr: dpr,
+                badge: (imageNumbers != null && i < imageNumbers!.length
+                        ? imageNumbers![i]
+                        : i + 1)
+                    .toString(),
+                onTap: () => onTapImage != null
+                    ? onTapImage!(i)
+                    : _openPreview(context, i),
                 onRemove:
                     onRemove == null ? null : () => onRemove!.call(i),
               ),
             if (trailing != null)
               SizedBox(
-                width: (constraints.maxWidth - spacing * (cols - 1)) / cols,
-                height: (constraints.maxWidth - spacing * (cols - 1)) / cols,
+                width: tileSize,
+                height: tileSize,
                 child: trailing,
               ),
           ],
@@ -313,22 +427,38 @@ class ImageGrid extends StatelessWidget {
 
 /// 全屏看图。网格缩略图和折叠卡片都走这里，保证点开体验一致。
 void openImageViewer(BuildContext context, List<String> images, int index) {
+  if (images.isEmpty) return;
+  final safeIndex = index.clamp(0, images.length - 1);
   Navigator.of(context).push(
-    PageRouteBuilder(
+    PageRouteBuilder<void>(
       opaque: false,
       barrierColor: Colors.black,
+      transitionDuration: AppMotion.quick,
+      reverseTransitionDuration: AppMotion.quick,
       pageBuilder: (_, __, ___) => _PhotoViewer(
         images: images,
-        initialIndex: index,
+        initialIndex: safeIndex,
       ),
+      transitionsBuilder: (context, animation, _, child) {
+        if (AppMotion.reduced(context)) return child;
+        return FadeTransition(
+          opacity: CurvedAnimation(
+            parent: animation,
+            curve: AppMotion.easeOutQuart,
+          ),
+          child: child,
+        );
+      },
     ),
   );
 }
 
 class _Thumb extends StatelessWidget {
   const _Thumb({
+    super.key,
     required this.path,
     required this.size,
+    required this.dpr,
     this.onTap,
     this.onRemove,
     this.badge,
@@ -336,6 +466,7 @@ class _Thumb extends StatelessWidget {
 
   final String path;
   final double size;
+  final double dpr;
   final VoidCallback? onTap;
   final VoidCallback? onRemove;
 
@@ -344,6 +475,7 @@ class _Thumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final decodeW = (size * dpr).round().clamp(64, 1024);
     return SizedBox(
       width: size,
       height: size,
@@ -356,7 +488,7 @@ class _Thumb extends StatelessWidget {
                 borderRadius: BorderRadius.circular(AppRadius.sm),
                 child: buildImageRef(
                   path,
-                  thumbWidth: (size * 2).round(),
+                  thumbWidth: decodeW,
                 ),
               ),
             ),
@@ -387,103 +519,30 @@ class _Thumb extends StatelessWidget {
             ),
           if (onRemove != null)
             Positioned(
-              right: 2,
-              top: 2,
+              right: 0,
+              top: 0,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: onRemove,
-                child: Container(
-                  width: 20,
-                  height: 20,
-                  decoration: const BoxDecoration(
-                    color: Color(0xCC1A1D26),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.close,
-                      size: 13, color: Colors.white),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 全屏看图。
-///
-/// 交互按微信那套来：
-/// - **单击图片直接退出**，不用去右上角找关闭按钮
-/// - **双击在两种状态间切换**：整图（contain）↔ 宽度填满（横屏时图片上下都能看）
-///   填满之后单指上下拖动看图片的不同高度段
-/// - 双指仍可自由缩放
-/// - 没放大时左右滑动切上一张 / 下一张
-class _PhotoViewer extends StatefulWidget {
-  const _PhotoViewer({required this.images, required this.initialIndex});
-
-  final List<String> images;
-  final int initialIndex;
-
-  @override
-  State<_PhotoViewer> createState() => _PhotoViewerState();
-}
-
-class _PhotoViewerState extends State<_PhotoViewer> {
-  late final PageController _controller =
-      PageController(initialPage: widget.initialIndex);
-  late int _index = widget.initialIndex;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  /// 放大状态下横向滑动切图。越界就不动，不绕回第一张。
-  void _swipeTo(int delta) {
-    final next = _index + delta;
-    if (next < 0 || next >= widget.images.length) return;
-    if (!_controller.hasClients) return;
-    _controller.animateToPage(
-      next,
-      duration: const Duration(milliseconds: 260),
-      curve: Curves.easeOutCubic,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          PageView.builder(
-            controller: _controller,
-            itemCount: widget.images.length,
-            onPageChanged: (i) => setState(() => _index = i),
-            itemBuilder: (_, i) => _ZoomableImage(
-              key: ValueKey(widget.images[i]),
-              ref: widget.images[i],
-              onTap: () => Navigator.of(context).pop(),
-              onSwipe: widget.images.length > 1 ? _swipeTo : null,
-            ),
-          ),
-          if (widget.images.length > 1)
-            Positioned(
-              bottom: 28,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(AppRadius.full),
-                  ),
-                  child: Text(
-                    '${_index + 1} / ${widget.images.length}',
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                child: const SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: Align(
+                    alignment: Alignment.topRight,
+                    child: Padding(
+                      padding: EdgeInsets.only(top: 2, right: 2),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Color(0xCC1A1D26),
+                          shape: BoxShape.circle,
+                        ),
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: Icon(Icons.close, size: 13, color: Colors.white),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -496,128 +555,1224 @@ class _PhotoViewerState extends State<_PhotoViewer> {
 
 /// 全屏看图时的解码宽度上限（物理像素）。
 ///
-/// 一张位图占的内存是 `宽 × 高 × 4 字节`，跟文件大小无关。作业图常见两种来源：
+/// 一张位图占的内存是 `宽 × 高 × 4 字节`，跟文件大小无关。作业图常见三种来源：
 ///
-///   - 手机拍的照：4000×3000，解码后 **48MB**
-///   - 截图/微信图：2275×1280，解码后 **11.6MB**
+///   - 截图 / 微信图：2275×1280（11.6MB）或 1080×4500 长截图（19.4MB）
+///   - 手机竖拍作业：3000×4000，原样解码 **48MB**
+///   - 手机横拍作业：4000×3000，原样解码 **48MB**
 ///
-/// 3200 这个值的取法：
-///   - 低于它 → 不动。2275 宽的截图原样解码，放大看文字不受影响，
-///     这正是最常看的类型，不能为了省内存牺牲清晰度。
-///   - 高于它 → 按 3200 解。4000 宽的手机照位图从 48MB 降到 31MB，
-///     在 6 倍放大的极限情况下也只损失一点点细节，肉眼基本无感。
-///
-/// 另外它给 ImageCache 兜了底：没有这个上限时，一张 8000×6000 的图解码要
-/// 192MB，会一次性把 50MB 的缓存撑爆并逐出全部其它图。
-const int _kZoomDecodeWidth = 3200;
+/// 2400 这个值的取法：
+///   - 低于它 → 不动。2275 宽的截图和 1080 宽的长截图原样解码，放大看字
+///     完全不损清晰度。
+///   - 高于它 → 按 2400 宽解。4000×3000 降到 2400×1800（17.3MB），
+///     3000×4000 降到 2400×3200（30.7MB），解码耗时与纹理上传量显著下降，
+///     配合看图期间临时放宽 ImageCache，相邻页可以常驻内存不反复重解码。
+const int _kZoomDecodeWidth = 2400;
 
-class _ZoomableImage extends StatefulWidget {
-  const _ZoomableImage({
-    super.key,
-    required this.ref,
-    required this.onTap,
-    this.onSwipe,
+/// 解码最大高度上限：防超长微信拼接截图（如 1080×9000）超出中低端安卓平板
+/// `GL_MAX_TEXTURE_SIZE = 4096` 导致全黑无法渲染。
+const int _kZoomDecodeMaxHeight = 4096;
+
+/// 看图期间临时保障的位图内存缓存上限，退出即恢复到启动时的 50MB。
+/// 保证「上一张 + 当前张 + 下一张」三张大图可同时常驻内存，来回切图零重解码。
+const int _kViewerMinCacheBytes = 120 << 20;
+
+/// 双指/双击最大缩放倍数。
+const double _kMaxZoomScale = 6.0;
+
+/// 第一张继续往前翻 / 最后一张继续往后翻的边界提示文案。
+const String _kFirstImageHint = '已是第一张，前面没有图片了';
+const String _kLastImageHint = '已是最后一张，后面没有图片了';
+
+ImageProvider _viewerImageProvider(ImageProvider raw) => ResizeImage(
+      raw,
+      width: _kZoomDecodeWidth,
+      height: _kZoomDecodeMaxHeight,
+      policy: ResizeImagePolicy.fit,
+    );
+
+@immutable
+class _PhotoTransform {
+  const _PhotoTransform({
+    this.scale = 1.0,
+    this.tx = 0.0,
+    this.ty = 0.0,
   });
 
-  final String ref;
-  final VoidCallback onTap;
+  static const identity = _PhotoTransform();
 
-  /// 放大到横向已无余地时，横向滑动改为切图：`-1` 上一张，`1` 下一张。
-  final void Function(int delta)? onSwipe;
+  final double scale;
+  final double tx;
+  final double ty;
+
+  bool get isZoomed => scale > 1.01;
+
+  static _PhotoTransform lerp(_PhotoTransform a, _PhotoTransform b, double t) =>
+      _PhotoTransform(
+        scale: a.scale + (b.scale - a.scale) * t,
+        tx: a.tx + (b.tx - a.tx) * t,
+        ty: a.ty + (b.ty - a.ty) * t,
+      );
 
   @override
-  State<_ZoomableImage> createState() => _ZoomableImageState();
+  bool operator ==(Object other) =>
+      other is _PhotoTransform &&
+      other.scale == scale &&
+      other.tx == tx &&
+      other.ty == ty;
+
+  @override
+  int get hashCode => Object.hash(scale, tx, ty);
 }
 
-class _ZoomableImageState extends State<_ZoomableImage>
-    with SingleTickerProviderStateMixin {
-  ImageProvider? _provider;
-  ImageStream? _stream;
-  ImageStreamListener? _listener;
+class _SlideController extends ValueNotifier<_PhotoTransform> {
+  _SlideController() : super(_PhotoTransform.identity);
 
-  /// 图片原始像素尺寸，算缩放比例要用
-  Size? _pixelSize;
-  bool _failed = false;
+  /// 解码后图片尺寸（只用宽高比），由 [_PhotoSlide] 解析完写入。
+  Size? pixelSize;
 
-  final _tc = TransformationController();
-  late final AnimationController _anim = AnimationController(
+  /// 该页是否加载失败；为 true 时单击优先触发重试而非直接关闭看图页。
+  bool failed = false;
+
+  /// 由 [_PhotoSlide] 注册的重试触发器。
+  VoidCallback? onRetry;
+
+  bool get isZoomed => value.isZoomed;
+
+  void reset() {
+    if (value != _PhotoTransform.identity) {
+      value = _PhotoTransform.identity;
+    }
+  }
+
+  /// 图片在 1x 居中适配进 [vp] 后的逻辑尺寸。
+  Size? contentSizeFor(Size vp) {
+    final ps = pixelSize;
+    if (ps == null || ps.width <= 0 || ps.height <= 0) return null;
+    if (vp.width <= 0 || vp.height <= 0) return null;
+    final fit = math.min(vp.width / ps.width, vp.height / ps.height);
+    return Size(ps.width * fit, ps.height * fit);
+  }
+
+  static ({double min, double max}) _axisBounds(
+    double s,
+    double vp,
+    double content,
+  ) {
+    final left = s * (vp - content) / 2;
+    final right = s * (vp + content) / 2;
+    final minOffset = vp - right;
+    final maxOffset = -left;
+    if (minOffset > maxOffset) {
+      final center = vp * (1 - s) / 2;
+      return (min: center, max: center);
+    }
+    return (min: minOffset, max: maxOffset);
+  }
+
+  static ({double minX, double maxX, double minY, double maxY}) boundsFor(
+    double s,
+    Size vp,
+    Size content,
+  ) {
+    final x = _axisBounds(s, vp.width, content.width);
+    final y = _axisBounds(s, vp.height, content.height);
+    return (minX: x.min, maxX: x.max, minY: y.min, maxY: y.max);
+  }
+
+  static Offset clampOffset(
+    double s,
+    double tx,
+    double ty,
+    Size vp,
+    Size content,
+  ) {
+    final b = boundsFor(s, vp, content);
+    return Offset(
+      tx.clamp(b.minX, b.maxX),
+      ty.clamp(b.minY, b.maxY),
+    );
+  }
+
+  /// 图片左边缘是否已经贴住视口左边（再向右滑应当切到上一张）。
+  bool atLeftEdge(Size vp) {
+    final content = contentSizeFor(vp);
+    if (content == null) return true;
+    final b = boundsFor(value.scale, vp, content);
+    return value.tx >= b.maxX - 1.0;
+  }
+
+  /// 图片右边缘是否已经贴住视口右边（再向左滑应当切到下一张）。
+  bool atRightEdge(Size vp) {
+    final content = contentSizeFor(vp);
+    if (content == null) return true;
+    final b = boundsFor(value.scale, vp, content);
+    return value.tx <= b.minX + 1.0;
+  }
+
+  /// 应用一次平移增量并钳制在图片边界内。
+  /// 返回横向被边界挡住而未被消费的位移（与 `delta.dx` 同号），
+  /// 供外层在拖到图片边缘继续横向推进时无缝接力翻页。
+  double applyPan(Offset delta, Size vp) {
+    final content = contentSizeFor(vp);
+    if (content == null) return delta.dx;
+    final rawTx = value.tx + delta.dx;
+    final rawTy = value.ty + delta.dy;
+    final clamped = clampOffset(value.scale, rawTx, rawTy, vp, content);
+    value = _PhotoTransform(
+      scale: value.scale,
+      tx: clamped.dx,
+      ty: clamped.dy,
+    );
+    return rawTx - clamped.dx;
+  }
+
+  void clampToViewport(Size vp) {
+    final content = contentSizeFor(vp);
+    if (content == null) return;
+    if (value.scale <= 1.01) {
+      reset();
+      return;
+    }
+    final clamped = clampOffset(value.scale, value.tx, value.ty, vp, content);
+    value = _PhotoTransform(
+      scale: value.scale,
+      tx: clamped.dx,
+      ty: clamped.dy,
+    );
+  }
+}
+
+enum _DragMode {
+  none,
+  undecided,
+  paging,
+  panning,
+  pinching,
+}
+
+/// 全屏看图。
+///
+/// 交互按微信 / 系统相册的丝滑标准设计：
+/// - **单击直接退出**（若正在惯性滑动中，单击先停住画面不误退）
+/// - **双击聚焦缩放**：整图 ↔ 宽度填满（宽图 / 竖屏下 2.2×），以双击点为焦点展开
+/// - **双指自由缩放与平移**：支持轻度橡皮筋越界并在松手时回弹归位
+/// - **统一手势驱动翻页**：顶层手势直接接管 `PageController.position.drag`，
+///   彻底消除 `InteractiveViewer` 与 `PageView` 的手势竞技场冲突；无论是默认大小、
+///   双击铺满全屏还是任意倍率放大，滑到图片边缘均可 1:1 跟手切上一张 / 下一张
+/// - **首尾边界回馈**：第一张继续往前翻提示「已是第一张，前面没有图片了」，
+///   最后一张继续往后翻提示「已是最后一张，后面没有图片了」，配柔和回弹与轻触觉反馈
+class _PhotoViewer extends StatefulWidget {
+  const _PhotoViewer({required this.images, required this.initialIndex});
+
+  final List<String> images;
+  final int initialIndex;
+
+  @override
+  State<_PhotoViewer> createState() => _PhotoViewerState();
+}
+
+class _PhotoViewerState extends State<_PhotoViewer>
+    with TickerProviderStateMixin {
+  late final PageController _controller =
+      PageController(initialPage: widget.initialIndex);
+  late int _index = widget.initialIndex;
+
+  final Map<int, _SlideController> _slides = {};
+  final Set<String> _prefetchInFlight = {};
+  bool _prefetchedInitial = false;
+  late final int _prevImageCacheBytes;
+
+  Size _viewport = Size.zero;
+
+  // 双击缩放 / 越界回弹动画
+  late final AnimationController _zoomAnim = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 220),
   );
-  Animation<Matrix4>? _tween;
+  _PhotoTransform _zoomFrom = _PhotoTransform.identity;
+  _PhotoTransform _zoomTo = _PhotoTransform.identity;
+  int _zoomSlideIndex = 0;
 
-  /// 是否处于放大状态。放大后才允许拖动，否则左右滑动手势要留给翻页。
-  bool _zoomed = false;
+  // 放大态拖动松手后的二维惯性滑行
+  late final AnimationController _flingAnim = AnimationController.unbounded(
+    vsync: this,
+  );
+  int _flingSlideIndex = 0;
+  double _flingStartTx = 0;
+  double _flingStartTy = 0;
+  double _flingDirX = 0;
+  double _flingDirY = 0;
 
-  /// 本次手势里累计的横向位移，以及是否已经翻过页（一次手势只翻一张）。
-  double _swipeX = 0;
-  bool _swipeConsumed = false;
+  // 手势状态机
+  _DragMode _mode = _DragMode.none;
+  Drag? _pageDrag;
+  int _gestureStartIndex = 0;
+  Offset? _doubleTapPos;
+  Offset _undecidedDelta = Offset.zero;
+  double _edgePushX = 0;
+  double _startBoundaryPull = 0;
+  double _endBoundaryPull = 0;
+  bool _boundaryNotifiedThisGesture = false;
+  bool _stoppedFlingOnDown = false;
+
+  // 双指缩放锚点
+  double _pinchStartScale = 1.0;
+  Offset _pinchSceneFocal = Offset.zero;
+
+  // 首尾边界提示胶囊
+  String? _hintText;
+  IconData? _hintIcon;
+  bool _hintVisible = false;
+  Timer? _hintTimer;
+  DateTime? _lastHapticAt;
 
   @override
   void initState() {
     super.initState();
-    _anim.addListener(() {
-      final t = _tween;
-      if (t != null) _tc.value = t.value;
-    });
-    _resolve();
+    ImmersiveOverlay.enter();
+    final cache = PaintingBinding.instance.imageCache;
+    _prevImageCacheBytes = cache.maximumSizeBytes;
+    if (cache.maximumSizeBytes < _kViewerMinCacheBytes) {
+      cache.maximumSizeBytes = _kViewerMinCacheBytes;
+    }
+
+    _controller.addListener(_onPageScroll);
+    _zoomAnim.addListener(_onZoomTick);
+    _flingAnim.addListener(_onFlingTick);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_prefetchedInitial) {
+      _prefetchedInitial = true;
+      _prefetchNeighbors(_index);
+    }
   }
 
   @override
   void dispose() {
-    final l = _listener;
-    if (l != null) _stream?.removeListener(l);
-    _anim.dispose();
-    _tc.dispose();
+    ImmersiveOverlay.leave();
+    _hintTimer?.cancel();
+    _pageDrag?.cancel();
+    _controller.removeListener(_onPageScroll);
+    _controller.dispose();
+    _zoomAnim.dispose();
+    _flingAnim.dispose();
+    for (final s in _slides.values) {
+      s.dispose();
+    }
+    _slides.clear();
+    PaintingBinding.instance.imageCache.maximumSizeBytes = _prevImageCacheBytes;
     super.dispose();
   }
 
-  Future<void> _resolve() async {
-    final raw = await imageProviderOf(widget.ref);
-    if (!mounted) return;
-    if (raw == null) {
-      setState(() => _failed = true);
+  _SlideController _slideOf(int index) =>
+      _slides.putIfAbsent(index, _SlideController.new);
+
+  _SlideController get _currentSlide => _slideOf(_index);
+
+  bool get _isPageTransitioning {
+    if (!_controller.hasClients || !_controller.position.hasViewportDimension) {
+      return false;
+    }
+    final page = _controller.page;
+    if (page == null) return false;
+    return (page - page.round()).abs() > 0.01;
+  }
+
+  /// 页面完全滑出视野后，静默把离屏页的缩放复位到 1x；
+  /// 滑一半松手弹回原页时不复位，保留用户的当前放大状态。
+  void _onPageScroll() {
+    if (!_controller.hasClients || !_controller.position.hasViewportDimension) {
+      return;
+    }
+    final page = _controller.page;
+    if (page == null) return;
+    for (final entry in _slides.entries) {
+      if ((page - entry.key).abs() >= 0.99 && entry.value.isZoomed) {
+        entry.value.reset();
+      }
+    }
+  }
+
+  void _prefetchNeighbors(int center) {
+    // 紧邻上一张/下一张直接预解码进 ImageCache，滑过去零等待；
+    // 用在途集合去重而非永久跳过，长相册滑回早期已被逐出或断网失败的图可自动补热。
+    for (final delta in const [-1, 1]) {
+      final target = center + delta;
+      if (target < 0 || target >= widget.images.length) continue;
+      final ref = widget.images[target];
+      if (!_prefetchInFlight.add(ref)) continue;
+      unawaited(_precacheRef(ref));
+    }
+    // 再往外一张仅预热云端磁盘缓存，不占内存位图
+    for (final delta in const [-2, 2]) {
+      final target = center + delta;
+      if (target < 0 || target >= widget.images.length) continue;
+      final ref = widget.images[target];
+      if (isCloudRef(ref) && CloudImageCache.peek(cloudKeyOf(ref)) == null) {
+        unawaited(CloudImageCache.get(cloudKeyOf(ref)));
+      }
+    }
+  }
+
+  Future<void> _precacheRef(String ref) async {
+    try {
+      final raw = peekImageProviderOf(ref) ?? await imageProviderOf(ref);
+      if (!mounted || raw == null) return;
+      await precacheImage(
+        _viewerImageProvider(raw),
+        context,
+        onError: (_, __) {},
+      );
+    } finally {
+      _prefetchInFlight.remove(ref);
+    }
+  }
+
+  void _stopAnimations({bool completeZoomOut = false}) {
+    if (_zoomAnim.isAnimating) {
+      _zoomAnim.stop();
+      if (completeZoomOut && _zoomTo == _PhotoTransform.identity) {
+        _slides[_zoomSlideIndex]?.value = _PhotoTransform.identity;
+      }
+    }
+    if (_flingAnim.isAnimating) _flingAnim.stop();
+  }
+
+  void _onZoomTick() {
+    final slide = _slides[_zoomSlideIndex];
+    if (slide == null) return;
+    final t = Curves.easeOutCubic.transform(_zoomAnim.value);
+    slide.value = _PhotoTransform.lerp(_zoomFrom, _zoomTo, t);
+  }
+
+  void _animateSlideTo(
+    int index,
+    _PhotoTransform target, {
+    Duration duration = const Duration(milliseconds: 220),
+  }) {
+    _stopAnimations();
+    final slide = _slideOf(index);
+    if (AppMotion.reduced(context)) {
+      slide.value = target;
+      return;
+    }
+    _zoomSlideIndex = index;
+    _zoomFrom = slide.value;
+    _zoomTo = target;
+    _zoomAnim
+      ..duration = duration
+      ..forward(from: 0);
+  }
+
+  void _onFlingTick() {
+    final slide = _slides[_flingSlideIndex];
+    final content = slide?.contentSizeFor(_viewport);
+    if (slide == null || content == null) {
+      _flingAnim.stop();
+      return;
+    }
+    final dist = _flingAnim.value;
+    final rawTx = _flingStartTx + _flingDirX * dist;
+    final rawTy = _flingStartTy + _flingDirY * dist;
+    final clamped = _SlideController.clampOffset(
+      slide.value.scale,
+      rawTx,
+      rawTy,
+      _viewport,
+      content,
+    );
+    final movedX = (clamped.dx - slide.value.tx).abs();
+    final movedY = (clamped.dy - slide.value.ty).abs();
+    if (dist > 1.0 && movedX < 0.05 && movedY < 0.05) {
+      _flingAnim.stop();
+      return;
+    }
+    slide.value = _PhotoTransform(
+      scale: slide.value.scale,
+      tx: clamped.dx,
+      ty: clamped.dy,
+    );
+  }
+
+  void _startPanFling(Offset velocity) {
+    final slide = _currentSlide;
+    if (!slide.isZoomed || slide.contentSizeFor(_viewport) == null) return;
+    final speed = velocity.distance;
+    if (speed < 100) return;
+
+    _stopAnimations();
+    final clampedSpeed = math.min(speed, 4500.0);
+    _flingSlideIndex = _index;
+    _flingStartTx = slide.value.tx;
+    _flingStartTy = slide.value.ty;
+    _flingDirX = velocity.dx / speed;
+    _flingDirY = velocity.dy / speed;
+    _flingAnim.animateWith(
+      FrictionSimulation(
+        0.025,
+        0.0,
+        clampedSpeed,
+        constantDeceleration: 120,
+      ),
+    );
+  }
+
+  // ---------------- 边界提示 ----------------
+
+  void _showBoundaryHint({required bool isFirst}) {
+    final now = DateTime.now();
+    if (_lastHapticAt == null ||
+        now.difference(_lastHapticAt!) > const Duration(milliseconds: 350)) {
+      _lastHapticAt = now;
+      HapticFeedback.lightImpact();
+    }
+
+    final text = isFirst ? _kFirstImageHint : _kLastImageHint;
+    final icon = isFirst ? Icons.first_page_rounded : Icons.last_page_rounded;
+    _hintTimer?.cancel();
+    setState(() {
+      _hintText = text;
+      _hintIcon = icon;
+      _hintVisible = true;
+    });
+    _hintTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted) return;
+      setState(() => _hintVisible = false);
+    });
+  }
+
+  void _hideBoundaryHint() {
+    _hintTimer?.cancel();
+    if (!_hintVisible) return;
+    setState(() => _hintVisible = false);
+  }
+
+  // ---------------- 翻页拖拽桥接 ----------------
+
+  void _onPageDragCancel() {
+    _pageDrag = null;
+  }
+
+  void _startPageDrag(Offset globalPosition, Offset localPosition) {
+    if (!_controller.hasClients || !_controller.position.hasViewportDimension) {
+      return;
+    }
+    _pageDrag?.cancel();
+    _pageDrag = _controller.position.drag(
+      DragStartDetails(
+        globalPosition: globalPosition,
+        localPosition: localPosition,
+      ),
+      _onPageDragCancel,
+    );
+  }
+
+  void _updatePageDrag(
+    Offset globalPosition,
+    Offset localPosition,
+    double dx,
+    double dy,
+  ) {
+    if (dx == 0) return;
+    final drag = _pageDrag;
+    if (drag == null) return;
+    drag.update(
+      DragUpdateDetails(
+        globalPosition: globalPosition,
+        localPosition: localPosition,
+        delta: Offset(dx, 0.0),
+        primaryDelta: dx,
+      ),
+    );
+    if (dx.abs() >= dy.abs()) {
+      _checkBoundaryDuringDrag(dx);
+    }
+  }
+
+  void _checkBoundaryDuringDrag(double dx) {
+    if (_boundaryNotifiedThisGesture || !_controller.hasClients) return;
+    final pos = _controller.position;
+    final lastIndex = widget.images.length - 1;
+
+    // 仅当本次手势「本来就在第一张」且继续向右拉（试图看前一张）时才提示，
+    // 避免从第 2 张猛滑到第 1 张顺带越界时误触发。
+    if (_gestureStartIndex == 0 &&
+        dx > 0 &&
+        pos.pixels <= pos.minScrollExtent + 0.5) {
+      _endBoundaryPull = 0;
+      _startBoundaryPull += dx;
+      if (_startBoundaryPull >= 24.0 ||
+          pos.pixels <= pos.minScrollExtent - 16.0) {
+        _boundaryNotifiedThisGesture = true;
+        _showBoundaryHint(isFirst: true);
+      }
       return;
     }
 
-    // 原图比 _kZoomDecodeWidth 宽才缩，否则原样（resizeIfNeeded 内部会判断）。
-    // 必须把缩过之后的 provider 存进 _provider：build 里用的是它，
-    // 存原图等于白缩，两份位图会各占一份内存。
-    final p = ResizeImage.resizeIfNeeded(_kZoomDecodeWidth, null, raw);
+    if (_gestureStartIndex == lastIndex &&
+        dx < 0 &&
+        pos.pixels >= pos.maxScrollExtent - 0.5) {
+      _startBoundaryPull = 0;
+      _endBoundaryPull += -dx;
+      if (_endBoundaryPull >= 24.0 ||
+          pos.pixels >= pos.maxScrollExtent + 16.0) {
+        _boundaryNotifiedThisGesture = true;
+        _showBoundaryHint(isFirst: false);
+      }
+    }
+  }
 
+  void _endPageDrag(Offset velocity) {
+    final drag = _pageDrag;
+    if (drag == null) return;
+    final vx = velocity.dx;
+
+    if (!_boundaryNotifiedThisGesture &&
+        _controller.hasClients &&
+        vx.abs() > velocity.dy.abs() * 1.15) {
+      final pos = _controller.position;
+      final lastIndex = widget.images.length - 1;
+      if (_gestureStartIndex == 0 &&
+          vx > 240 &&
+          pos.pixels <= pos.minScrollExtent + 8.0) {
+        _boundaryNotifiedThisGesture = true;
+        _showBoundaryHint(isFirst: true);
+      } else if (_gestureStartIndex == lastIndex &&
+          vx < -240 &&
+          pos.pixels >= pos.maxScrollExtent - 8.0) {
+        _boundaryNotifiedThisGesture = true;
+        _showBoundaryHint(isFirst: false);
+      }
+    }
+
+    _pageDrag = null;
+    drag.end(
+      DragEndDetails(
+        velocity: Velocity(pixelsPerSecond: Offset(vx, 0.0)),
+        primaryVelocity: vx,
+      ),
+    );
+  }
+
+  // ---------------- 顶层统一手势 ----------------
+
+  void _handlePointerDown(PointerDownEvent event) {
+    _stoppedFlingOnDown = _flingAnim.isAnimating;
+    _stopAnimations(completeZoomOut: true);
+  }
+
+  void _handleTap() {
+    if (_stoppedFlingOnDown) {
+      _stoppedFlingOnDown = false;
+      return;
+    }
+    final slide = _currentSlide;
+    if (slide.failed && slide.onRetry != null) {
+      slide.onRetry!();
+      return;
+    }
+    Navigator.of(context).pop();
+  }
+
+  void _handleDoubleTap(Size vp) {
+    _stoppedFlingOnDown = false;
+    if (_isPageTransitioning) return;
+    final slide = _currentSlide;
+    final content = slide.contentSizeFor(vp);
+    if (content == null) return;
+
+    if (slide.value.scale > 1.02) {
+      _animateSlideTo(_index, _PhotoTransform.identity);
+      return;
+    }
+
+    // 竖图在横屏平板上优先按屏幕宽度铺满；本来就接近铺满（手机竖屏或横图）则放大 2.2×。
+    var k = vp.width / content.width;
+    if (k < 1.35) k = 2.2;
+    k = k.clamp(1.35, _kMaxZoomScale);
+
+    // 以双击位置为焦点放大并居中对齐，再钳制到图片可视边界内，不露黑边。
+    final focal = _doubleTapPos ?? Offset(vp.width / 2, vp.height / 2);
+    _doubleTapPos = null;
+    final rawTx = vp.width / 2 - focal.dx * k;
+    final rawTy = vp.height / 2 - focal.dy * k;
+    final clamped = _SlideController.clampOffset(k, rawTx, rawTy, vp, content);
+
+    _animateSlideTo(
+      _index,
+      _PhotoTransform(scale: k, tx: clamped.dx, ty: clamped.dy),
+    );
+  }
+
+  void _onScaleStart(ScaleStartDetails details, Size vp) {
+    _stoppedFlingOnDown = false;
+    _stopAnimations(completeZoomOut: true);
+    _undecidedDelta = Offset.zero;
+    _edgePushX = 0;
+    _startBoundaryPull = 0;
+    _endBoundaryPull = 0;
+    _boundaryNotifiedThisGesture = false;
+
+    final settledPage = _controller.hasClients &&
+            _controller.position.hasViewportDimension &&
+            _controller.page != null
+        ? _controller.page!.round().clamp(0, widget.images.length - 1)
+        : _index;
+    _gestureStartIndex = settledPage;
+
+    // 连续快滑时正在翻页过渡中：单指立刻接住当前页继续跟手拖，零延迟。
+    if (_isPageTransitioning && details.pointerCount == 1) {
+      _mode = _DragMode.paging;
+      _startPageDrag(details.focalPoint, details.localFocalPoint);
+      return;
+    }
+
+    final slide = _currentSlide;
+    if (details.pointerCount >= 2) {
+      final pageOffset = _controller.hasClients &&
+              _controller.position.hasViewportDimension &&
+              _controller.page != null
+          ? (_controller.page! - _controller.page!.round()).abs()
+          : 0.0;
+      if (slide.contentSizeFor(vp) == null || pageOffset >= 0.25) {
+        _mode = _DragMode.none;
+        return;
+      }
+      _mode = _DragMode.pinching;
+      _pinchStartScale = slide.value.scale;
+      _pinchSceneFocal = Offset(
+        (details.localFocalPoint.dx - slide.value.tx) / slide.value.scale,
+        (details.localFocalPoint.dy - slide.value.ty) / slide.value.scale,
+      );
+      return;
+    }
+
+    // 未放大或尚未加载出图片时，单指直接交给翻页，零犹豫、零竞技场冲突。
+    if (!slide.isZoomed || slide.contentSizeFor(vp) == null) {
+      _mode = _DragMode.paging;
+      _startPageDrag(details.focalPoint, details.localFocalPoint);
+      return;
+    }
+
+    // 放大态单指拖动：采集前 6dp 位移判断方向，决定平移图片还是边缘切页。
+    _mode = _DragMode.undecided;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details, Size vp) {
+    final slide = _currentSlide;
+
+    if (_mode == _DragMode.pinching) {
+      final content = slide.contentSizeFor(vp);
+      if (content == null) return;
+      final rawS = _pinchStartScale * details.scale;
+      final double s;
+      if (rawS < 1.0) {
+        s = math.max(0.75, 1.0 - (1.0 - rawS) * 0.35);
+      } else if (rawS > _kMaxZoomScale) {
+        s = math.min(
+          _kMaxZoomScale + 1.5,
+          _kMaxZoomScale + (rawS - _kMaxZoomScale) * 0.25,
+        );
+      } else {
+        s = rawS;
+      }
+
+      final rawTx = details.localFocalPoint.dx - _pinchSceneFocal.dx * s;
+      final rawTy = details.localFocalPoint.dy - _pinchSceneFocal.dy * s;
+
+      if (s >= 1.0) {
+        final clamped = _SlideController.clampOffset(s, rawTx, rawTy, vp, content);
+        slide.value = _PhotoTransform(scale: s, tx: clamped.dx, ty: clamped.dy);
+      } else {
+        final centerX = vp.width * (1 - s) / 2;
+        final centerY = vp.height * (1 - s) / 2;
+        slide.value = _PhotoTransform(
+          scale: s,
+          tx: centerX + (rawTx - centerX) * 0.35,
+          ty: centerY + (rawTy - centerY) * 0.35,
+        );
+      }
+      return;
+    }
+
+    if (_mode == _DragMode.paging) {
+      _updatePageDrag(
+        details.focalPoint,
+        details.localFocalPoint,
+        details.focalPointDelta.dx,
+        details.focalPointDelta.dy,
+      );
+      return;
+    }
+
+    if (_mode == _DragMode.undecided) {
+      final delta = details.focalPointDelta;
+      _undecidedDelta += delta;
+      if (_undecidedDelta.distance < 6.0) return;
+
+      final adx = _undecidedDelta.dx.abs();
+      final ady = _undecidedDelta.dy.abs();
+      final isHorizontal = adx > ady * 1.15;
+      final atEdge = _undecidedDelta.dx > 0
+          ? slide.atLeftEdge(vp)
+          : slide.atRightEdge(vp);
+
+      if (isHorizontal && atEdge) {
+        _mode = _DragMode.paging;
+        _startPageDrag(details.focalPoint, details.localFocalPoint);
+        _updatePageDrag(
+          details.focalPoint,
+          details.localFocalPoint,
+          _undecidedDelta.dx,
+          _undecidedDelta.dy,
+        );
+      } else {
+        _mode = _DragMode.panning;
+        slide.applyPan(_undecidedDelta, vp);
+      }
+      return;
+    }
+
+    if (_mode == _DragMode.panning) {
+      final delta = details.focalPointDelta;
+      final overflowX = slide.applyPan(delta, vp);
+      if (overflowX != 0 && delta.dx.abs() > delta.dy.abs() * 1.4) {
+        if ((_edgePushX > 0 && overflowX < 0) ||
+            (_edgePushX < 0 && overflowX > 0)) {
+          _edgePushX = 0;
+        }
+        _edgePushX += overflowX;
+        // 放大状态下平移到图片边缘后，继续明显横向推进时无缝接力翻页
+        if (_edgePushX.abs() >= 22.0) {
+          _mode = _DragMode.paging;
+          _startPageDrag(details.focalPoint, details.localFocalPoint);
+          _updatePageDrag(
+            details.focalPoint,
+            details.localFocalPoint,
+            overflowX,
+            delta.dy,
+          );
+        }
+      } else {
+        // 回到图片内部或转为纵向滑动，清空边缘蓄力，杜绝上下浏览时误触切图
+        _edgePushX = 0;
+      }
+    }
+  }
+
+  void _onScaleEnd(ScaleEndDetails details, Size vp) {
+    final mode = _mode;
+    _mode = _DragMode.none;
+    final velocity = details.velocity.pixelsPerSecond;
+
+    if (mode == _DragMode.paging) {
+      _endPageDrag(velocity);
+    } else if (mode == _DragMode.undecided) {
+      // 超快单帧轻拂：尚未累积满 6dp 就抬手时，按速度兜底识别切页或边界提示
+      final slide = _currentSlide;
+      final isHorizontalFlick =
+          velocity.dx.abs() > 240 && velocity.dx.abs() > velocity.dy.abs() * 1.15;
+      final atEdge = velocity.dx > 0 ? slide.atLeftEdge(vp) : slide.atRightEdge(vp);
+
+      if (isHorizontalFlick && atEdge) {
+        final center = Offset(vp.width / 2, vp.height / 2);
+        _startPageDrag(center, center);
+        final lastIndex = widget.images.length - 1;
+        if (_gestureStartIndex == 0 && velocity.dx > 0) {
+          _updatePageDrag(center, center, 16.0, 0.0);
+          _boundaryNotifiedThisGesture = true;
+          _showBoundaryHint(isFirst: true);
+        } else if (_gestureStartIndex == lastIndex && velocity.dx < 0) {
+          _updatePageDrag(center, center, -16.0, 0.0);
+          _boundaryNotifiedThisGesture = true;
+          _showBoundaryHint(isFirst: false);
+        }
+        _endPageDrag(velocity);
+      } else {
+        if (_undecidedDelta != Offset.zero) {
+          slide.applyPan(_undecidedDelta, vp);
+        }
+        _startPanFling(velocity);
+      }
+    } else if (mode == _DragMode.panning) {
+      _startPanFling(velocity);
+    }
+
+    // 无论以哪种模式结束（含双指抬起剩单指的场景），都兜底把越界缩放回弹到合法区间
+    _settleScaleBounds(vp);
+  }
+
+  void _settleScaleBounds(Size vp) {
+    final slide = _currentSlide;
+    final s = slide.value.scale;
+    if (s < 1.02) {
+      if (slide.value != _PhotoTransform.identity) {
+        _animateSlideTo(
+          _index,
+          _PhotoTransform.identity,
+          duration: const Duration(milliseconds: 180),
+        );
+      }
+      return;
+    }
+    if (s > _kMaxZoomScale) {
+      final content = slide.contentSizeFor(vp);
+      if (content == null) return;
+      final cx = (vp.width / 2 - slide.value.tx) / s;
+      final cy = (vp.height / 2 - slide.value.ty) / s;
+      final rawTx = vp.width / 2 - cx * _kMaxZoomScale;
+      final rawTy = vp.height / 2 - cy * _kMaxZoomScale;
+      final clamped = _SlideController.clampOffset(
+        _kMaxZoomScale,
+        rawTx,
+        rawTy,
+        vp,
+        content,
+      );
+      _animateSlideTo(
+        _index,
+        _PhotoTransform(scale: _kMaxZoomScale, tx: clamped.dx, ty: clamped.dy),
+        duration: const Duration(milliseconds: 180),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final reduce = AppMotion.reduced(context);
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+        systemNavigationBarColor: Colors.black,
+        systemNavigationBarIconBrightness: Brightness.light,
+      ),
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            final vp = Size(constraints.maxWidth, constraints.maxHeight);
+            if (_viewport != vp) {
+              _viewport = vp;
+              _stopAnimations();
+              final current = _slides[_index];
+              if (current != null) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) current.clampToViewport(vp);
+                });
+              }
+            }
+
+            return Stack(
+              children: [
+                Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: _handlePointerDown,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _handleTap,
+                    onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+                    onDoubleTap: () => _handleDoubleTap(vp),
+                    onScaleStart: (d) => _onScaleStart(d, vp),
+                    onScaleUpdate: (d) => _onScaleUpdate(d, vp),
+                    onScaleEnd: (d) => _onScaleEnd(d, vp),
+                    child: IgnorePointer(
+                      child: ScrollConfiguration(
+                        behavior: ScrollConfiguration.of(context).copyWith(
+                          overscroll: false,
+                        ),
+                        child: PageView.builder(
+                          controller: _controller,
+                          // 预构建左右相邻各 1 页，滑动瞬间图片已解码就绪，零转圈闪烁
+                          allowImplicitScrolling: true,
+                          physics: const BouncingScrollPhysics(
+                            parent: AlwaysScrollableScrollPhysics(),
+                          ),
+                          itemCount: widget.images.length,
+                          onPageChanged: (i) {
+                            setState(() => _index = i);
+                            _hideBoundaryHint();
+                            _prefetchNeighbors(i);
+                          },
+                          itemBuilder: (_, i) => _PhotoSlide(
+                            key: ValueKey('$i:${widget.images[i]}'),
+                            ref: widget.images[i],
+                            controller: _slideOf(i),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  bottom: bottomPad + (widget.images.length > 1 ? 66 : 32),
+                  left: 24,
+                  right: 24,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: AnimatedSwitcher(
+                        duration: reduce ? Duration.zero : AppMotion.quick,
+                        switchInCurve: AppMotion.easeOutQuart,
+                        switchOutCurve: Curves.easeIn,
+                        transitionBuilder: (child, animation) =>
+                            FadeTransition(
+                          opacity: animation,
+                          child: child,
+                        ),
+                        child: _hintVisible && _hintText != null
+                            ? Container(
+                                key: ValueKey(_hintText),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xE01C1F2A),
+                                  borderRadius:
+                                      BorderRadius.circular(AppRadius.full),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.14),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (_hintIcon != null) ...[
+                                      Icon(
+                                        _hintIcon,
+                                        size: 16,
+                                        color:
+                                            Colors.white.withValues(alpha: 0.9),
+                                      ),
+                                      const SizedBox(width: 6),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        _hintText!,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w500,
+                                          height: 1.25,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                  ),
+                ),
+                if (widget.images.length > 1)
+                  Positioned(
+                    bottom: bottomPad + 24,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(AppRadius.full),
+                          ),
+                          child: Text(
+                            '${_index + 1} / ${widget.images.length}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _PhotoSlide extends StatefulWidget {
+  const _PhotoSlide({
+    super.key,
+    required this.ref,
+    required this.controller,
+  });
+
+  final String ref;
+  final _SlideController controller;
+
+  @override
+  State<_PhotoSlide> createState() => _PhotoSlideState();
+}
+
+class _PhotoSlideState extends State<_PhotoSlide> {
+  ImageProvider? _provider;
+  ImageStream? _stream;
+  ImageStreamListener? _listener;
+  Size? _pixelSize;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.onRetry = _retry;
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PhotoSlide oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      if (oldWidget.controller.onRetry == _retry) {
+        oldWidget.controller.onRetry = null;
+      }
+      widget.controller.onRetry = _retry;
+    }
+    if (oldWidget.ref != widget.ref ||
+        oldWidget.controller != widget.controller) {
+      _detachStream();
+      _provider = null;
+      _pixelSize = null;
+      _failed = false;
+      widget.controller.failed = false;
+      _resolve();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (widget.controller.onRetry == _retry) {
+      widget.controller.onRetry = null;
+    }
+    _detachStream();
+    super.dispose();
+  }
+
+  void _retry() {
+    if (!mounted) return;
+    _detachStream();
+    setState(() {
+      _provider = null;
+      _pixelSize = null;
+      _failed = false;
+    });
+    widget.controller.failed = false;
+    if (isCloudRef(widget.ref)) {
+      unawaited(
+        CloudImageCache.evict(cloudKeyOf(widget.ref)).then((_) {
+          if (mounted) _resolve();
+        }),
+      );
+    } else {
+      _resolve();
+    }
+  }
+
+  void _detachStream() {
+    final l = _listener;
+    if (l != null) _stream?.removeListener(l);
+    _stream = null;
+    _listener = null;
+  }
+
+  void _resolve() {
+    final syncRaw = peekImageProviderOf(widget.ref);
+    if (syncRaw != null) {
+      _attachProvider(syncRaw, allowSyncAssign: true);
+      return;
+    }
+    unawaited(_resolveAsync());
+  }
+
+  Future<void> _resolveAsync() async {
+    final targetRef = widget.ref;
+    final raw = await imageProviderOf(targetRef);
+    if (!mounted || widget.ref != targetRef) return;
+    if (raw == null) {
+      widget.controller.failed = true;
+      setState(() => _failed = true);
+      return;
+    }
+    _attachProvider(raw, allowSyncAssign: false);
+  }
+
+  void _attachProvider(ImageProvider raw, {required bool allowSyncAssign}) {
+    final p = _viewerImageProvider(raw);
     final stream = p.resolve(const ImageConfiguration());
+    var syncing = allowSyncAssign;
+
     late ImageStreamListener listener;
     listener = ImageStreamListener(
       (info, _) {
-        if (!mounted) return;
-        setState(() {
+        final size = Size(
+          info.image.width.toDouble(),
+          info.image.height.toDouble(),
+        );
+        widget.controller.pixelSize = size;
+        widget.controller.failed = false;
+        if (syncing) {
+          // 同步命中 ImageCache：直接赋值，首帧 build 即可出图，零转圈闪烁。
           _provider = p;
-          // 这里拿到的是**解码后**的尺寸。宽高比跟原图一致，
-          // 下面的 fit / content 计算只依赖比例，所以不影响布局。
-          _pixelSize = Size(
-            info.image.width.toDouble(),
-            info.image.height.toDouble(),
-          );
-        });
+          _pixelSize = size;
+          _failed = false;
+        } else if (mounted) {
+          setState(() {
+            _provider = p;
+            _pixelSize = size;
+            _failed = false;
+          });
+        }
       },
       onError: (e, st) {
-        if (mounted) setState(() => _failed = true);
+        widget.controller.failed = true;
+        if (syncing) {
+          _failed = true;
+        } else if (mounted) {
+          setState(() => _failed = true);
+        }
       },
     );
     _stream = stream;
     _listener = listener;
     stream.addListener(listener);
+    syncing = false;
   }
 
   @override
   Widget build(BuildContext context) {
     if (_failed) {
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: const Center(
-          child: Icon(Icons.broken_image_outlined,
-              color: Colors.white54, size: 48),
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.broken_image_outlined,
+              color: Colors.white54,
+              size: 48,
+            ),
+            SizedBox(height: 10),
+            Text(
+              '加载失败，点击重试',
+              style: TextStyle(color: Colors.white60, fontSize: 13),
+            ),
+          ],
         ),
       );
     }
@@ -628,7 +1783,10 @@ class _ZoomableImageState extends State<_ZoomableImage>
         child: SizedBox(
           width: 26,
           height: 26,
-          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white38),
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: Colors.white38,
+          ),
         ),
       );
     }
@@ -639,150 +1797,36 @@ class _ZoomableImageState extends State<_ZoomableImage>
         final fit = math.min(vp.width / ps.width, vp.height / ps.height);
         final content = Size(ps.width * fit, ps.height * fit);
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          onDoubleTap: () => _toggleZoom(vp, content),
-          child: InteractiveViewer(
-            transformationController: _tc,
-            minScale: 1,
-            maxScale: 6,
-            // 没放大时不抢横向手势，交给 PageView 翻页
-            panEnabled: _zoomed,
-            scaleEnabled: true,
-            // InteractiveViewer 的边界是按 child 的**布局尺寸**算的，而我们的 child 是整个
-            // 视口、图片居中摆在里面，左右本来就有留白。它拦不住「在留白里横向拖」，
-            // 横屏双击填满后仍能拖出黑边。这里关掉它的内建边界，换成按图片实际
-            // 可视矩形自己钳制（见 _clampMatrix）。
-            boundaryMargin: const EdgeInsets.all(double.infinity),
-            onInteractionStart: (_) {
-              _swipeX = 0;
-              _swipeConsumed = false;
-            },
-            onInteractionUpdate: (d) {
-              _clampMatrix(vp, content);
-              _maybeSwipe(vp, content, d.focalPointDelta.dx);
-            },
-            onInteractionEnd: (_) {
-              _clampMatrix(vp, content);
-              _syncZoomMode();
-            },
+        final imageLayer = SizedBox(
+          width: vp.width,
+          height: vp.height,
+          child: Center(
             child: SizedBox(
-              width: vp.width,
-              height: vp.height,
-              child: Center(
-                child: SizedBox(
-                  width: content.width,
-                  height: content.height,
-                  child: Image(
-                    image: provider,
-                    fit: BoxFit.fill,
-                    gaplessPlayback: true,
-                    filterQuality: FilterQuality.medium,
-                  ),
-                ),
+              width: content.width,
+              height: content.height,
+              child: Image(
+                image: provider,
+                fit: BoxFit.fill,
+                gaplessPlayback: true,
+                filterQuality: FilterQuality.medium,
               ),
+            ),
+          ),
+        );
+
+        return ClipRect(
+          child: ValueListenableBuilder<_PhotoTransform>(
+            valueListenable: widget.controller,
+            child: imageLayer,
+            builder: (_, t, child) => Transform(
+              transform: Matrix4.identity()
+                ..translate(t.tx, t.ty)
+                ..scale(t.scale, t.scale),
+              child: child,
             ),
           ),
         );
       },
     );
-  }
-
-  /// 放大后横向已经拖不动了（双击填满的竖图），此时横向滑动应当切上/下一张。
-  ///
-  /// 棘手之处：放大后单指手势被 InteractiveViewer 接管，PageView 根本收不到，
-  /// 光靠钳制只会「拖不动也不翻页」。所以在这里把横向位移自己攒起来，
-  /// 过阈值就主动翻一页。横向还有平移余地时（放大的横图）不拦，照常平移。
-  void _maybeSwipe(Size vp, Size content, double dx) {
-    if (_swipeConsumed || widget.onSwipe == null || dx == 0) return;
-    final s = _tc.value.getMaxScaleOnAxis();
-    if (content.width * s > vp.width + 1) return;
-    _swipeX += dx;
-    if (_swipeX.abs() < 64) return;
-    final dir = _swipeX < 0 ? 1 : -1;
-    _swipeX = 0;
-    _swipeConsumed = true;
-    widget.onSwipe!(dir);
-  }
-
-  /// 手势结束后刷新一次状态：`_zoomed` 决定要不要吃掉横向手势，
-  /// 缩放比变了则重算「还要不要自己接管纵向」。两者都只影响 build 的入参，
-  /// 所以统一 setState 重算一次即可。
-  void _syncZoomMode() {
-    final z = _tc.value.getMaxScaleOnAxis() > 1.01;
-    setState(() => _zoomed = z);
-  }
-
-  /// 把变换矩阵的平移量钳制在「图片不能露出背景」的范围内。
-  ///
-  /// 规则跟微信一致：
-  /// - 缩放后的图片比视口窄 → 那一轴没有可拖的余地，钉死在居中
-  /// - 比视口宽 → 允许平移，但图片边缘不能进到视口内部（左右拖到边就停）
-  ///
-  /// 横屏竖图双击填满后，横向刚好等于视口宽，于是横向被锁死、只剩上下能拖，
-  /// 正是要看图片不同高度时该有的手感。
-  void _clampMatrix(Size vp, Size content) {
-    final m = _tc.value;
-    final s = m.getMaxScaleOnAxis();
-    if (s <= 0 || content.width <= 0 || content.height <= 0) return;
-
-    final e = _clampAxis(m.storage[12], s, vp.width, content.width);
-    final f = _clampAxis(m.storage[13], s, vp.height, content.height);
-    if ((e - m.storage[12]).abs() < 0.5 && (f - m.storage[13]).abs() < 0.5) {
-      return;
-    }
-    _tc.value = m.clone()
-      ..setEntry(0, 3, e)
-      ..setEntry(1, 3, f);
-  }
-
-  /// 单轴钳制。[offset] 是矩阵在该轴的平移量（`storage[12]` / `storage[13]`）。
-  ///
-  /// 图片在 child 里居中，缩放 s 后它的左/右边缘相对 offset 分别是
-  /// `s*(vp-content)/2` 和 `s*(vp+content)/2`，据此反推 offset 的合法区间。
-  double _clampAxis(double offset, double s, double vp, double content) {
-    final left = s * (vp - content) / 2;
-    final right = s * (vp + content) / 2;
-    final minOffset = vp - right; // 右边缘贴住视口右边
-    final maxOffset = -left; // 左边缘贴住视口左边
-    if (minOffset > maxOffset) {
-      // 内容比视口窄：可拖空间为负，直接钉在居中
-      return vp * (1 - s) / 2;
-    }
-    return offset.clamp(minOffset, maxOffset);
-  }
-
-  /// 双击：整图 ↔ 宽度填满。
-  ///
-  /// 「填满」= 把图片缩放到横向刚好铺满屏幕，此时竖图的高度会超出屏幕，
-  /// 于是单指上下拨就能看图片的上中下不同部分（横屏看作业照片正是这个用法）。
-  void _toggleZoom(Size vp, Size content) {
-    final current = _tc.value.getMaxScaleOnAxis();
-    final Matrix4 target;
-    var zoomingIn = false;
-
-    if (current > 1.01) {
-      target = Matrix4.identity();
-    } else {
-      // 横向填满所需倍率；本来就已经填满（宽图）就放大到 2 倍
-      var k = vp.width / content.width;
-      if (k < 1.02) k = 2.0;
-      final canvasW = vp.width * k;
-      final canvasH = vp.height * k;
-      // 图片在画布里居中，算出「图片左上角对齐视口左上角」需要的位移
-      final tx = (canvasW - vp.width) / 2;
-      final ty = (canvasH - content.height * k) / 2;
-      target = Matrix4.identity()..translate(-tx, -ty)..scale(k);
-      zoomingIn = true;
-    }
-
-    _tween = Matrix4Tween(begin: _tc.value, end: target)
-        .chain(CurveTween(curve: Curves.easeOutCubic))
-        .animate(_anim);
-    setState(() => _zoomed = zoomingIn);
-    _anim
-      ..reset()
-      ..forward();
   }
 }
