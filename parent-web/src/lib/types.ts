@@ -41,6 +41,8 @@ export interface Attachment {
   mime: string
   /** 仅视频（可选）：时长秒数，0 或未填表示未知 */
   duration?: number
+  /** 仅视频（可选）：首帧封面图云端对象 key */
+  posterKey?: string
   /** 以下五个仅 link */
   url: string
   title: string

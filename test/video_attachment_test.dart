@@ -56,5 +56,64 @@ void main() {
       });
       expect(link.isVideo, isFalse);
     });
+
+    test('toMap 保留 posterKey/posterLocalPath，toCloudMap 剔除本地路径', () {
+      const att = Attachment(
+        kind: 'file',
+        id: 'vid01',
+        key: 'f/fam1/homework/hw1/att-vid01.mp4',
+        localPath: '/data/local/vid01.mp4',
+        posterKey: 'f/fam1/homework/hw1/att-vid01-poster.jpg',
+        posterLocalPath: '/data/local/vid01_poster.jpg',
+        name: '背诵视频.mp4',
+        size: 1234567,
+        mime: 'video/mp4',
+        duration: 85,
+      );
+
+      expect(att.isVideo, isTrue);
+      expect(att.needsUpload, isFalse);
+
+      final localMap = att.toMap();
+      expect(localMap['posterKey'], 'f/fam1/homework/hw1/att-vid01-poster.jpg');
+      expect(localMap['posterLocalPath'], '/data/local/vid01_poster.jpg');
+      expect(localMap['duration'], 85);
+
+      final cloudMap = att.toCloudMap();
+      expect(cloudMap['posterKey'], 'f/fam1/homework/hw1/att-vid01-poster.jpg');
+      expect(cloudMap.containsKey('localPath'), isFalse);
+      expect(cloudMap.containsKey('posterLocalPath'), isFalse);
+
+      final roundtrip = Attachment.fromMap(localMap);
+      expect(roundtrip.posterKey, att.posterKey);
+      expect(roundtrip.posterLocalPath, att.posterLocalPath);
+      expect(roundtrip.duration, 85);
+    });
+
+    test('仅缺 posterKey 时 needsUpload 仍为 true，缺本地封面则为 false', () {
+      const pendingPoster = Attachment(
+        kind: 'file',
+        id: 'vid02',
+        key: 'f/fam1/homework/hw1/att-vid02.mp4',
+        posterLocalPath: '/data/local/vid02_poster.jpg',
+        name: 'demo.mp4',
+        mime: 'video/mp4',
+      );
+      expect(pendingPoster.needsUpload, isTrue);
+
+      final uploaded = pendingPoster.copyWith(
+        posterKey: 'f/fam1/homework/hw1/att-vid02-poster.jpg',
+      );
+      expect(uploaded.needsUpload, isFalse);
+
+      const legacyVideo = Attachment(
+        kind: 'file',
+        id: 'vid03',
+        key: 'f/fam1/homework/hw1/att-vid03.mp4',
+        name: 'old.mp4',
+        mime: 'video/mp4',
+      );
+      expect(legacyVideo.needsUpload, isFalse);
+    });
   });
 }

@@ -326,38 +326,63 @@ class SyncService extends ChangeNotifier {
     }
   }
 
-  /// 上传缺 key 的附件，返回带上云端 key 的新列表；任何一个失败就返回 null。
+  /// 上传缺 key 的附件与视频封面，返回带上云端 key 的新列表；主文件上传失败则返回 null。
   ///
   /// 文件名不参与 key：中文名、空格、重名都会让 URL 变脏。
   /// key 用附件的稳定 id 拼，家长删掉中间某个附件再传，也不会互相覆盖。
   Future<List<Attachment>?> _uploadAttachments(Homework hw) async {
     if (hw.attachments.isEmpty) return hw.attachments;
     final out = <Attachment>[];
-    for (final a in hw.attachments) {
-      if (!a.isFile || a.key.isNotEmpty || a.localPath.isEmpty) {
-        out.add(a);
+    for (var i = 0; i < hw.attachments.length; i++) {
+      var cur = hw.attachments[i];
+      if (!cur.isFile) {
+        out.add(cur);
         continue;
       }
-      final file = File(a.localPath);
-      if (!await file.exists()) {
-        // 原文件被系统清了：保留卡片（云端如果已有 key 还能打开），
-        // 不让它拖住整条作业
-        debugPrint('attachment file gone: ${a.localPath}');
-        out.add(a);
-        continue;
+      final tag = cur.id.isNotEmpty ? cur.id : 'idx$i';
+      if (cur.key.isEmpty && cur.localPath.isNotEmpty) {
+        final file = File(cur.localPath);
+        if (!await file.exists()) {
+          // 原文件被系统清了：保留卡片（云端如果已有 key 还能打开），
+          // 不让它拖住整条作业
+          debugPrint('attachment file gone: ${cur.localPath}');
+          out.add(cur);
+          continue;
+        }
+        try {
+          final ext = p.extension(cur.localPath);
+          final key = 'f/${hw.familyId}/homework/${hw.id}/att-$tag$ext';
+          // 流式直传（支持高达 100MB 的视频而不把整文件读进内存）
+          await _api.uploadFile(key, file, _mimeOfAttachment(cur));
+          cur = cur.copyWith(key: key);
+        } catch (e) {
+          _noteError(e);
+          debugPrint('upload attachment ${cur.name} failed: $e');
+          return null;
+        }
       }
-      try {
-        final ext = p.extension(a.localPath);
-        final tag = a.id.isNotEmpty ? a.id : 'idx${hw.attachments.indexOf(a)}';
-        final key = 'f/${hw.familyId}/homework/${hw.id}/att-$tag$ext';
-        // 流式直传（支持高达 100MB 的视频而不把整文件读进内存）
-        await _api.uploadFile(key, file, _mimeOfAttachment(a));
-        out.add(a.copyWith(key: key));
-      } catch (e) {
-        _noteError(e);
-        debugPrint('upload attachment ${a.name} failed: $e');
-        return null;
+
+      // 视频首帧封面图（几十 KB JPEG）：与视频同目录，失败不阻断已传好的主视频
+      if (cur.isVideo &&
+          cur.posterKey.isEmpty &&
+          cur.posterLocalPath.isNotEmpty) {
+        final posterFile = File(cur.posterLocalPath);
+        if (await posterFile.exists()) {
+          try {
+            final posterBytes = await posterFile.readAsBytes();
+            if (posterBytes.isNotEmpty) {
+              final posterKey =
+                  'f/${hw.familyId}/homework/${hw.id}/att-$tag-poster.jpg';
+              await _api.uploadImage(posterKey, posterBytes, 'image/jpeg');
+              cur = cur.copyWith(posterKey: posterKey);
+            }
+          } catch (e) {
+            debugPrint('upload video poster ${cur.name} failed: $e');
+          }
+        }
       }
+
+      out.add(cur);
     }
     return out;
   }

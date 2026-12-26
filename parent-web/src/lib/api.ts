@@ -52,6 +52,7 @@ function toAttachment(v: unknown): Attachment | null {
     size: num(r.size),
     mime: str(r.mime),
     ...(num(r.duration) > 0 ? { duration: Math.round(num(r.duration)) } : {}),
+    ...(str(r.posterKey) ? { posterKey: str(r.posterKey) } : {}),
     url: str(r.url),
     title: str(r.title),
     desc: str(r.desc),
@@ -73,6 +74,7 @@ function toCloudAttachment(a: Attachment): Record<string, unknown> {
   if (a.size > 0) out.size = a.size
   if (a.mime) out.mime = a.mime
   if (a.duration && a.duration > 0) out.duration = Math.round(a.duration)
+  if (a.posterKey) out.posterKey = a.posterKey
   if (a.url) out.url = a.url
   if (a.title) out.title = a.title
   if (a.desc) out.desc = a.desc
@@ -410,6 +412,22 @@ export async function uploadHomeworkVideo(
       ? file
       : new Blob([file], { type: mime })
   await cloud.uploadImage(key, body, onProgress)
+  return key
+}
+
+/**
+ * 上传视频首帧封面图（JPEG），返回云端 key。
+ * 与主视频共用 `att-<id>` 前缀，文件仅几十 KB。
+ */
+export async function uploadHomeworkVideoPoster(
+  familyId: string,
+  homeworkId: string,
+  attachmentId: string,
+  blob: Blob,
+): Promise<string> {
+  const key = `f/${familyId}/homework/${homeworkId}/att-${attachmentId}-poster.jpg`
+  const body = blob.type === 'image/jpeg' ? blob : new Blob([blob], { type: 'image/jpeg' })
+  await cloud.uploadImage(key, body)
   return key
 }
 

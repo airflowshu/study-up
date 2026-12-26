@@ -21,6 +21,8 @@ class Attachment {
     this.size = 0,
     this.mime = '',
     this.duration = 0,
+    this.posterKey = '',
+    this.posterLocalPath = '',
     this.url = '',
     this.title = '',
     this.desc = '',
@@ -55,6 +57,12 @@ class Attachment {
   /// 仅视频（可选）：时长秒数，0 表示未知（不写入 JSON，保持与老版本完全兼容）
   final int duration;
 
+  /// 仅视频（可选）：首帧封面图云端对象 key，空串表示未生成或尚未上云
+  final String posterKey;
+
+  /// 仅视频（可选）：本地封面图绝对路径，仅发起上传的家长设备有（不上传云端）
+  final String posterLocalPath;
+
   /// 以下五个仅 link 用
   final String url;
   final String title;
@@ -79,10 +87,13 @@ class Attachment {
         target.endsWith('.3gp');
   }
 
-  /// 还差一次上传：有本地文件，但云端还没有 key。
-  bool get needsUpload => isFile && key.isEmpty && localPath.isNotEmpty;
+  /// 还差一次上传：有本地文件尚未上云，或视频封面尚未上云。
+  bool get needsUpload =>
+      isFile &&
+      ((key.isEmpty && localPath.isNotEmpty) ||
+          (isVideo && posterKey.isEmpty && posterLocalPath.isNotEmpty));
 
-  /// 云端能看到的全部字段。localPath 是设备私有信息，不上传。
+  /// 云端能看到的全部字段。localPath / posterLocalPath 是设备私有信息，不上传。
   Map<String, Object?> toMap() => {
         'kind': kind,
         if (id.isNotEmpty) 'id': id,
@@ -92,6 +103,8 @@ class Attachment {
         if (size > 0) 'size': size,
         if (mime.isNotEmpty) 'mime': mime,
         if (duration > 0) 'duration': duration,
+        if (posterKey.isNotEmpty) 'posterKey': posterKey,
+        if (posterLocalPath.isNotEmpty) 'posterLocalPath': posterLocalPath,
         if (url.isNotEmpty) 'url': url,
         if (title.isNotEmpty) 'title': title,
         if (desc.isNotEmpty) 'desc': desc,
@@ -99,8 +112,10 @@ class Attachment {
         if (image.isNotEmpty) 'image': image,
       };
 
-  /// 去掉 localPath 的版本，用于上云。
-  Map<String, Object?> toCloudMap() => toMap()..remove('localPath');
+  /// 去掉 localPath / posterLocalPath 的版本，用于上云。
+  Map<String, Object?> toCloudMap() => toMap()
+    ..remove('localPath')
+    ..remove('posterLocalPath');
 
   factory Attachment.fromMap(Map<String, Object?> m) => Attachment(
         kind: (m['kind'] as String?) ?? 'file',
@@ -111,6 +126,8 @@ class Attachment {
         size: (m['size'] as num?)?.toInt() ?? 0,
         mime: (m['mime'] as String?) ?? '',
         duration: (m['duration'] as num?)?.toInt() ?? 0,
+        posterKey: (m['posterKey'] as String?) ?? '',
+        posterLocalPath: (m['posterLocalPath'] as String?) ?? '',
         url: (m['url'] as String?) ?? '',
         title: (m['title'] as String?) ?? '',
         desc: (m['desc'] as String?) ?? '',
@@ -126,6 +143,8 @@ class Attachment {
     int? size,
     String? mime,
     int? duration,
+    String? posterKey,
+    String? posterLocalPath,
     String? url,
     String? title,
     String? desc,
@@ -141,6 +160,8 @@ class Attachment {
         size: size ?? this.size,
         mime: mime ?? this.mime,
         duration: duration ?? this.duration,
+        posterKey: posterKey ?? this.posterKey,
+        posterLocalPath: posterLocalPath ?? this.posterLocalPath,
         url: url ?? this.url,
         title: title ?? this.title,
         desc: desc ?? this.desc,

@@ -29,6 +29,7 @@ import {
   uploadHomeworkFile,
   uploadHomeworkImage,
   uploadHomeworkVideo,
+  uploadHomeworkVideoPoster,
   VIDEO_EXT_RE,
   videoMetaOf,
 } from '@/lib/api'
@@ -87,38 +88,108 @@ interface EditImage {
   slot: string
 }
 
-/** 附件在编辑页的临时状态：多了「传没传完」、上传进度、本地预览地址与本地 File，存库前要剔掉。 */
+/** 附件在编辑页的临时状态：多了「传没传完」、上传进度、本地预览地址、封面预览与本地 File，存库前要剔掉。 */
 interface EditAttachment extends Attachment {
   upload: 'pending' | 'done' | 'failed'
   file?: File
   previewUrl?: string
+  posterPreviewUrl?: string
   progress?: number
 }
 
-/** 轻量探测本地视频时长（秒）。探测失败或浏览器不支持编码时返回 0，绝不阻断上传。 */
-function probeVideoDuration(blobUrl: string): Promise<number> {
+interface VideoMetaResult {
+  duration: number
+  posterBlob: Blob | null
+}
+
+/** 轻量探测本地视频时长（秒）并截取首帧 JPEG 封面。任何编码不支持或超时都静默降级，绝不阻断上传。 */
+function extractVideoMeta(blobUrl: string): Promise<VideoMetaResult> {
   return new Promise((resolve) => {
     const v = document.createElement('video')
-    v.preload = 'metadata'
+    v.preload = 'auto'
     v.muted = true
-    const done = (sec: number) => {
+    v.playsInline = true
+    let settled = false
+    let duration = 0
+
+    const finish = (posterBlob: Blob | null) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
       v.onloadedmetadata = null
+      v.onseeked = null
       v.onerror = null
       v.removeAttribute('src')
       v.load()
-      resolve(Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 0)
+      resolve({ duration, posterBlob })
     }
-    const timer = window.setTimeout(() => done(0), 5000)
+
+    const captureFrame = () => {
+      try {
+        const vw = v.videoWidth
+        const vh = v.videoHeight
+        if (!vw || !vh) {
+          finish(null)
+          return
+        }
+        const scale = vw > 640 ? 640 / vw : 1
+        const cw = Math.max(1, Math.round(vw * scale))
+        const ch = Math.max(1, Math.round(vh * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = cw
+        canvas.height = ch
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          finish(null)
+          return
+        }
+        ctx.drawImage(v, 0, 0, cw, ch)
+        canvas.toBlob((blob) => finish(blob), 'image/jpeg', 0.82)
+      } catch {
+        finish(null)
+      }
+    }
+
+    const timer = window.setTimeout(() => finish(null), 6500)
     v.onloadedmetadata = () => {
-      window.clearTimeout(timer)
-      done(v.duration)
+      duration = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0
+      const targetTime = Number.isFinite(v.duration) && v.duration >= 1
+        ? Math.min(0.5, v.duration / 4)
+        : 0
+      if (targetTime > 0) {
+        try {
+          v.currentTime = targetTime
+          return
+        } catch {
+          // 某些流式封装不支持 seek，退回当前帧
+        }
+      }
+      if (v.readyState >= 2) {
+        captureFrame()
+      } else {
+        v.onloadeddata = () => captureFrame()
+      }
     }
-    v.onerror = () => {
-      window.clearTimeout(timer)
-      done(0)
-    }
+    v.onseeked = () => captureFrame()
+    v.onerror = () => finish(null)
     v.src = blobUrl
   })
+}
+
+/** 从带分享文案的文本中提取第一个 http(s) 网址与前后文案提示。 */
+function parseLinkInput(raw: string): { url: string; titleHint: string } | null {
+  const m = /https?:\/\/[^\s，。；、）)\]】"<>]+/.exec(raw)
+  if (!m) return null
+  const url = m[0].replace(/[.,;:!?]+$/, '')
+  const rest = raw
+    .replace(url, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:链接|网址|分享链接|点击链接|地址)\s*[:：]\s*/, '')
+    .replace(/[:：,，、\-—|]+\s*$/, '')
+    .trim()
+  return { url, titleHint: rest.length >= 2 ? rest.slice(0, 120) : '' }
 }
 
 /**
@@ -207,6 +278,9 @@ export function HomeworkEditPage({
   const [linkOpen, setLinkOpen] = useState(false)
   const [linkUrl, setLinkUrl] = useState('')
   const [linkBusy, setLinkBusy] = useState(false)
+  const [editingLinkIdx, setEditingLinkIdx] = useState<number | null>(null)
+  const [editLinkTitle, setEditLinkTitle] = useState('')
+  const [editLinkDesc, setEditLinkDesc] = useState('')
   const [dragging, setDragging] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [confirmLeave, setConfirmLeave] = useState(false)
@@ -512,24 +586,76 @@ export function HomeworkEditPage({
         )
       }
       try {
-        const key = isVideoAttachment(item)
-          ? await uploadHomeworkVideo(
-              family.id,
-              homeworkId.current,
-              item.id,
-              item.file,
-              onProgress,
-            )
-          : await uploadHomeworkFile(
-              family.id,
-              homeworkId.current,
-              item.id,
-              item.file,
-              onProgress,
-            )
+        const video = isVideoAttachment(item)
+        const posterTask: Promise<{ duration: number; posterKey: string }> =
+          video && item.previewUrl
+            ? extractVideoMeta(item.previewUrl)
+                .then(async ({ duration, posterBlob }) => {
+                  let posterPreviewUrl = ''
+                  if (posterBlob) {
+                    posterPreviewUrl = URL.createObjectURL(posterBlob)
+                    blobUrlsRef.current.add(posterPreviewUrl)
+                  }
+                  if (duration > 0 || posterPreviewUrl) {
+                    setAttachments((prev) =>
+                      prev.map((x) =>
+                        x.id === item.id
+                          ? {
+                              ...x,
+                              ...(duration > 0 ? { duration } : {}),
+                              ...(posterPreviewUrl ? { posterPreviewUrl } : {}),
+                            }
+                          : x,
+                      ),
+                    )
+                  }
+                  if (!posterBlob) return { duration, posterKey: '' }
+                  try {
+                    const posterKey = await uploadHomeworkVideoPoster(
+                      family.id,
+                      homeworkId.current,
+                      item.id,
+                      posterBlob,
+                    )
+                    return { duration, posterKey }
+                  } catch (err) {
+                    console.warn('[视频封面上传失败，已忽略]', err)
+                    return { duration, posterKey: '' }
+                  }
+                })
+                .catch(() => ({ duration: 0, posterKey: '' }))
+            : Promise.resolve({ duration: 0, posterKey: '' })
+
+        const [key, posterMeta] = await Promise.all([
+          video
+            ? uploadHomeworkVideo(
+                family.id,
+                homeworkId.current,
+                item.id,
+                item.file,
+                onProgress,
+              )
+            : uploadHomeworkFile(
+                family.id,
+                homeworkId.current,
+                item.id,
+                item.file,
+                onProgress,
+              ),
+          posterTask,
+        ])
         setAttachments((prev) =>
           prev.map((x) =>
-            x.id === item.id ? { ...x, key, upload: 'done', progress: 100 } : x,
+            x.id === item.id
+              ? {
+                  ...x,
+                  key,
+                  ...(posterMeta.duration > 0 ? { duration: posterMeta.duration } : {}),
+                  ...(posterMeta.posterKey ? { posterKey: posterMeta.posterKey } : {}),
+                  upload: 'done',
+                  progress: 100,
+                }
+              : x,
           ),
         )
       } catch (e) {
@@ -636,14 +762,6 @@ export function HomeworkEditPage({
     setDirty(true)
     for (const item of created) {
       void uploadDoc(item)
-      if (item.previewUrl) {
-        void probeVideoDuration(item.previewUrl).then((dur) => {
-          if (dur <= 0) return
-          setAttachments((prev) =>
-            prev.map((x) => (x.id === item.id ? { ...x, duration: dur } : x)),
-          )
-        })
-      }
     }
   }
 
@@ -653,6 +771,10 @@ export function HomeworkEditPage({
       if (target?.previewUrl?.startsWith('blob:')) {
         URL.revokeObjectURL(target.previewUrl)
         blobUrlsRef.current.delete(target.previewUrl)
+      }
+      if (target?.posterPreviewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.posterPreviewUrl)
+        blobUrlsRef.current.delete(target.posterPreviewUrl)
       }
       return prev.filter((_, i) => i !== index)
     })
@@ -672,13 +794,14 @@ export function HomeworkEditPage({
     void uploadDoc(item)
   }
 
-  /** 加一条链接卡片：先让服务端抓标题，抓不到就退回「域名 + 网址」。 */
+  /** 加一条链接卡片：支持直接粘贴「文案 + 网址」；服务端抓不到具体标题时回退分享文案或域名。 */
   const addLink = async () => {
     const raw = linkUrl.trim()
     if (!raw) return
+    const extracted = parseLinkInput(raw)
     let parsed: URL
     try {
-      parsed = new URL(raw)
+      parsed = new URL(extracted?.url ?? raw)
     } catch {
       toast.error('这不是一个有效的网址')
       return
@@ -688,6 +811,7 @@ export function HomeworkEditPage({
       return
     }
 
+    const titleHint = extracted?.titleHint ?? ''
     setLinkBusy(true)
     try {
       let preview = {
@@ -701,8 +825,22 @@ export function HomeworkEditPage({
         preview = await fetchLinkPreview(parsed.toString())
       } catch {
         // 对方站点拒绝抓取很常见，不该因此发不出去
-        toast.error('抓不到标题，先按域名显示')
+        if (!titleHint) toast.error('抓不到标题，先按域名显示')
       }
+
+      let finalTitle = preview.title
+      let finalDesc = preview.desc
+      let finalSite = preview.site || parsed.hostname
+      if (titleHint) {
+        if (!finalTitle) {
+          finalTitle = titleHint
+        } else if (!finalDesc && !preview.image && titleHint.length > finalTitle.length) {
+          if (!finalSite || finalSite === parsed.hostname) finalSite = finalTitle
+          finalDesc = finalTitle
+          finalTitle = titleHint
+        }
+      }
+
       const created: EditAttachment = {
         id: newId().replace(/-/g, ''),
         kind: 'link',
@@ -711,9 +849,9 @@ export function HomeworkEditPage({
         size: 0,
         mime: '',
         url: preview.url || parsed.toString(),
-        title: preview.title,
-        desc: preview.desc,
-        site: preview.site || parsed.hostname,
+        title: finalTitle,
+        desc: finalDesc,
+        site: finalSite,
         image: preview.image,
         upload: 'done',
       }
@@ -724,6 +862,27 @@ export function HomeworkEditPage({
     } finally {
       setLinkBusy(false)
     }
+  }
+
+  const openEditLink = (index: number) => {
+    const target = attachments[index]
+    if (!target || target.kind !== 'link') return
+    setEditingLinkIdx(index)
+    setEditLinkTitle(target.title)
+    setEditLinkDesc(target.desc)
+  }
+
+  const saveEditLink = () => {
+    if (editingLinkIdx === null) return
+    setAttachments((prev) =>
+      prev.map((a, i) =>
+        i === editingLinkIdx
+          ? { ...a, title: editLinkTitle.trim(), desc: editLinkDesc.trim() }
+          : a,
+      ),
+    )
+    setDirty(true)
+    setEditingLinkIdx(null)
   }
 
   const pendingImageCount = images.filter((i) => i.upload !== 'done').length
@@ -829,6 +988,7 @@ export function HomeworkEditPage({
             size: a.size,
             mime: a.mime,
             ...(a.duration && a.duration > 0 ? { duration: a.duration } : {}),
+            ...(a.posterKey ? { posterKey: a.posterKey } : {}),
             url: a.url,
             title: a.title,
             desc: a.desc,
@@ -1239,7 +1399,9 @@ export function HomeworkEditPage({
                       <AttachmentCard
                         attachment={a}
                         previewUrl={a.previewUrl}
+                        posterUrl={a.posterPreviewUrl}
                         progress={a.upload === 'pending' ? a.progress : undefined}
+                        onEdit={a.kind === 'link' ? () => openEditLink(i) : undefined}
                         onRemove={() => removeAttachment(i)}
                       />
                       {a.upload === 'pending' ? (
@@ -1448,7 +1610,7 @@ export function HomeworkEditPage({
           if (!linkBusy) setLinkOpen(false)
         }}
         title="添加链接"
-        description="粘贴网址，会自动抓取标题和站点信息；抓不到就只显示域名。"
+        description="粘贴网址或分享文案，会自动抓取标题、简介与封面图；添加后也可随时微调。"
         footer={
           <>
             <Button disabled={linkBusy} onClick={() => setLinkOpen(false)}>
@@ -1468,12 +1630,47 @@ export function HomeworkEditPage({
         <Input
           value={linkUrl}
           onChange={(e) => setLinkUrl(e.target.value)}
-          placeholder="https://…"
+          placeholder="粘贴链接或微信分享文案（含 https://…）"
           autoFocus
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !linkBusy) void addLink()
           }}
         />
+      </Modal>
+
+      <Modal
+        open={editingLinkIdx !== null}
+        onClose={() => setEditingLinkIdx(null)}
+        title="编辑链接卡片"
+        footer={
+          <>
+            <Button onClick={() => setEditingLinkIdx(null)}>取消</Button>
+            <Button variant="primary" onClick={saveEditLink}>
+              保存
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <Field label="标题">
+            <Input
+              value={editLinkTitle}
+              onChange={(e) => setEditLinkTitle(e.target.value)}
+              placeholder="留空则显示链接地址"
+              autoFocus
+            />
+          </Field>
+          <Field label="简介（可选）">
+            <Input
+              value={editLinkDesc}
+              onChange={(e) => setEditLinkDesc(e.target.value)}
+              placeholder="例如：【新东方分级阅读】培养一生的阅读习惯"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') saveEditLink()
+              }}
+            />
+          </Field>
+        </div>
       </Modal>
 
       <Modal

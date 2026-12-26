@@ -16,6 +16,7 @@ import '../../core/utils.dart';
 import '../../data/clipboard_paste.dart';
 import '../../data/link_preview.dart';
 import '../../data/repository.dart';
+import '../../data/video_poster_service.dart';
 import '../../models/models.dart';
 import '../../state/app_state.dart';
 import '../../widgets/attachment_card.dart';
@@ -770,22 +771,37 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       final dir = await getApplicationDocumentsDirectory();
       final fileDir = Directory(p.join(dir.path, 'homework_files'));
       if (!await fileDir.exists()) await fileDir.create(recursive: true);
-      final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+      final fileUuid = const Uuid().v4();
+      final target = p.join(fileDir.path, '$fileUuid$ext');
       await src.copy(target);
+
+      final posterTarget = p.join(fileDir.path, '${fileUuid}_poster.jpg');
+      final preview = await extractLocalVideoPreview(
+        target,
+        outputPath: posterTarget,
+      );
 
       if (!mounted) {
         unawaited(_deleteTempFile(target));
+        if (preview.posterPath.isNotEmpty) {
+          unawaited(_deleteTempFile(preview.posterPath));
+        }
         return;
       }
       _ownedTempFiles.add(target);
+      if (preview.posterPath.isNotEmpty) {
+        _ownedTempFiles.add(preview.posterPath);
+      }
       setState(() {
         _attachments.add(Attachment(
           kind: 'file',
           id: const Uuid().v4().replaceAll('-', ''),
           localPath: target,
+          posterLocalPath: preview.posterPath,
           name: displayName,
           size: size,
           mime: _mimeForExt(ext),
+          duration: preview.duration,
         ));
         _busy = false;
         _busyHint = null;
@@ -835,7 +851,8 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
           if (ext.isEmpty || _mimeForExt(ext) == 'application/octet-stream') {
             ext = '.mp4';
           }
-          final target = p.join(fileDir.path, '${const Uuid().v4()}$ext');
+          final fileUuid = const Uuid().v4();
+          final target = p.join(fileDir.path, '$fileUuid$ext');
           if (f.path != null) {
             await File(f.path!).copy(target);
           } else if (f.bytes != null) {
@@ -844,13 +861,20 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
             skipped++;
             continue;
           }
+          final posterTarget = p.join(fileDir.path, '${fileUuid}_poster.jpg');
+          final preview = await extractLocalVideoPreview(
+            target,
+            outputPath: posterTarget,
+          );
           added.add(Attachment(
             kind: 'file',
             id: const Uuid().v4().replaceAll('-', ''),
             localPath: target,
+            posterLocalPath: preview.posterPath,
             name: f.name,
             size: f.size,
             mime: _mimeForExt(ext),
+            duration: preview.duration,
           ));
         } catch (_) {
           skipped++;
@@ -860,10 +884,16 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       if (!mounted) {
         for (final a in added) {
           unawaited(_deleteTempFile(a.localPath));
+          if (a.posterLocalPath.isNotEmpty) {
+            unawaited(_deleteTempFile(a.posterLocalPath));
+          }
         }
       } else {
         for (final a in added) {
           if (a.localPath.isNotEmpty) _ownedTempFiles.add(a.localPath);
+          if (a.posterLocalPath.isNotEmpty) {
+            _ownedTempFiles.add(a.posterLocalPath);
+          }
         }
         setState(() {
           _attachments.addAll(added);
@@ -1015,26 +1045,29 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     }
   }
 
-  /// 加一张链接卡片：粘贴 URL → 抓标题/描述/缩略图 → 抓不到就只用 URL。
+  /// 加一张链接卡片：粘贴 URL（或带文案的分享内容）→ 抓标题/描述/封面图 → 抓不到就用文案或 URL 兜底。
   Future<void> _addLink() async {
     var initial = '';
-    // 剪贴板里有链接就预填，省一次粘贴
+    // 剪贴板里有链接就预填，保留完整分享文案以便提取标题提示
     try {
       final clip = await Clipboard.getData(Clipboard.kTextPlain);
-      final guess = extractUrl(clip?.text ?? '');
-      if (guess != null) initial = guess;
+      final clipText = (clip?.text ?? '').trim();
+      final guess = extractUrl(clipText);
+      if (guess != null) {
+        initial = clipText.length <= 240 ? clipText : guess;
+      }
     } catch (_) {
       // 读不到剪贴板不影响手动输入
     }
     if (!mounted) return;
 
-    final url = await showDialog<String>(
+    final rawInput = await showDialog<String>(
       context: context,
       builder: (_) => _AddLinkDialog(initialUrl: initial),
     );
-    if (url == null || !mounted) return;
+    if (rawInput == null || !mounted) return;
 
-    final target = extractUrl(url) ?? url.trim();
+    final target = extractUrl(rawInput) ?? rawInput.trim();
     final uri = Uri.tryParse(target);
     if (uri == null ||
         !uri.hasScheme ||
@@ -1043,6 +1076,8 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       _toast('这不是一个有效的网址');
       return;
     }
+
+    final titleHint = extractTitleHint(rawInput, target);
 
     setState(() {
       _busy = true;
@@ -1060,20 +1095,101 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
       }
     }
     if (!mounted) return;
+
+    var title = preview?.title ?? '';
+    var desc = preview?.desc ?? '';
+    var site = preview?.site ?? '';
+    final image = preview?.image ?? '';
+    if (titleHint.isNotEmpty) {
+      if (title.isEmpty) {
+        title = titleHint;
+      } else if (desc.isEmpty && image.isEmpty && titleHint.length > title.length) {
+        // 远端只抓到通用站点名时，用粘贴文案做标题、站点名退为副标题
+        if (site.isEmpty || site == uri.host) site = title;
+        desc = title;
+        title = titleHint;
+      }
+    }
+
     setState(() {
       _attachments.add(Attachment(
         kind: 'link',
         id: const Uuid().v4().replaceAll('-', ''),
         url: target,
-        title: preview?.title ?? '',
-        desc: preview?.desc ?? '',
-        site: preview?.site ?? '',
-        image: preview?.image ?? '',
+        title: title,
+        desc: desc,
+        site: site,
+        image: image,
       ));
     });
-    if (preview == null || preview.isEmpty) {
+    if ((preview == null || preview.isEmpty) && title.isEmpty) {
       _toast('没抓到网页信息，卡片会显示链接地址');
     }
+  }
+
+  /// 一键重新抓取已有链接的封面、标题与简介（便于刷新历史保存的裸链接卡片）。
+  Future<void> _refreshLinkPreview(int index) async {
+    if (_busy || index < 0 || index >= _attachments.length) return;
+    final current = _attachments[index];
+    if (!current.isLink || current.url.isEmpty) return;
+
+    setState(() {
+      _busy = true;
+      _busyHint = '正在重新抓取链接预览…';
+    });
+    LinkPreview? preview;
+    try {
+      preview = await fetchLinkPreview(current.url);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyHint = null;
+        });
+      }
+    }
+    if (!mounted) return;
+    if (preview == null || preview.isEmpty) {
+      _toast('暂未抓取到更多网页信息');
+      return;
+    }
+    if (index >= _attachments.length || _attachments[index].id != current.id) {
+      return;
+    }
+    setState(() {
+      _attachments[index] = current.copyWith(
+        title: preview!.title.isNotEmpty ? preview.title : current.title,
+        desc: preview.desc.isNotEmpty ? preview.desc : current.desc,
+        site: preview.site.isNotEmpty ? preview.site : current.site,
+        image: preview.image.isNotEmpty ? preview.image : current.image,
+      );
+    });
+    _toast('已更新链接预览');
+  }
+
+  /// 手动微调链接卡片的标题与简介。
+  Future<void> _editLinkAttachment(int index) async {
+    if (index < 0 || index >= _attachments.length) return;
+    final current = _attachments[index];
+    if (!current.isLink) return;
+
+    final updated = await showDialog<({String title, String desc})>(
+      context: context,
+      builder: (_) => _EditLinkDialog(
+        initialTitle: current.title,
+        initialDesc: current.desc,
+      ),
+    );
+    if (updated == null || !mounted) return;
+    if (index >= _attachments.length || _attachments[index].id != current.id) {
+      return;
+    }
+    setState(() {
+      _attachments[index] = current.copyWith(
+        title: updated.title.trim(),
+        desc: updated.desc.trim(),
+      );
+    });
   }
 
   void _removeAttachment(int index) {
@@ -1082,6 +1198,10 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
     if (removed.localPath.isNotEmpty &&
         _ownedTempFiles.remove(removed.localPath)) {
       unawaited(_deleteTempFile(removed.localPath));
+    }
+    if (removed.posterLocalPath.isNotEmpty &&
+        _ownedTempFiles.remove(removed.posterLocalPath)) {
+      unawaited(_deleteTempFile(removed.posterLocalPath));
     }
     setState(() => _attachments.removeAt(index));
   }
@@ -1792,21 +1912,53 @@ class _HomeworkEditPageState extends State<HomeworkEditPage>
               if (_attachments.isNotEmpty) ...[
                 for (var i = 0; i < _attachments.length; i++)
                   Padding(
-                    padding: const EdgeInsets.only(bottom: AppSpace.sm - 2),
+                    padding: const EdgeInsets.only(bottom: AppSpace.sm),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Expanded(
                           child: AttachmentCard(attachment: _attachments[i]),
                         ),
-                        IconButton(
-                          tooltip: '删除',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => _removeAttachment(i),
-                          icon: Icon(
-                            Icons.close_rounded,
-                            size: 16,
-                            color: AppColors.textTertiary,
-                          ),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: '删除',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => _removeAttachment(i),
+                              icon: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: AppColors.textTertiary,
+                              ),
+                            ),
+                            if (_attachments[i].isLink) ...[
+                              IconButton(
+                                tooltip: '重新抓取预览',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _busy
+                                    ? null
+                                    : () => _refreshLinkPreview(i),
+                                icon: Icon(
+                                  Icons.refresh_rounded,
+                                  size: 15,
+                                  color: AppColors.textTertiary,
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: '编辑标题',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _busy
+                                    ? null
+                                    : () => _editLinkAttachment(i),
+                                icon: Icon(
+                                  Icons.edit_outlined,
+                                  size: 15,
+                                  color: AppColors.textTertiary,
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ],
                     ),
@@ -2331,8 +2483,8 @@ class _AddLinkDialogState extends State<_AddLinkDialog> {
             autofocus: true,
             keyboardType: TextInputType.url,
             decoration: const InputDecoration(
-              hintText: 'https://…',
-              helperText: '会尝试抓取网页标题和缩略图，抓不到就显示链接本身',
+              hintText: '粘贴链接或分享文案（含 https://…）',
+              helperText: '会自动抓取网页标题、简介与封面图（支持课程/阅读等动态页面）',
               helperMaxLines: 2,
             ),
             onSubmitted: (v) => Navigator.pop(context, v),
@@ -2347,6 +2499,84 @@ class _AddLinkDialogState extends State<_AddLinkDialog> {
         FilledButton(
           onPressed: () => Navigator.pop(context, _ctrl.text),
           child: const Text('添加'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 编辑链接标题与简介弹窗。
+class _EditLinkDialog extends StatefulWidget {
+  const _EditLinkDialog({
+    required this.initialTitle,
+    required this.initialDesc,
+  });
+
+  final String initialTitle;
+  final String initialDesc;
+
+  @override
+  State<_EditLinkDialog> createState() => _EditLinkDialogState();
+}
+
+class _EditLinkDialogState extends State<_EditLinkDialog> {
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _descCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.initialTitle);
+    _descCtrl = TextEditingController(text: widget.initialDesc);
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('编辑链接卡片'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _titleCtrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '标题',
+              hintText: '留空则显示链接地址',
+            ),
+            maxLines: 2,
+            minLines: 1,
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _descCtrl,
+            decoration: const InputDecoration(
+              labelText: '简介（可选）',
+              hintText: '例如：【新东方分级阅读】培养一生的阅读习惯',
+            ),
+            maxLines: 2,
+            minLines: 1,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(
+            context,
+            (title: _titleCtrl.text, desc: _descCtrl.text),
+          ),
+          child: const Text('保存'),
         ),
       ],
     );

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ExternalLink, FileText, Film, Link2, Play, X } from 'lucide-react'
+import { ExternalLink, FileText, Film, Link2, Pencil, Play, X } from 'lucide-react'
 import { imageUrl } from '@/components/image'
 import { cn } from '@/lib/cn'
 import { enterModal, exitModal, isTopModal } from '@/lib/modal'
@@ -136,20 +136,37 @@ function VideoModal({
 export function AttachmentCard({
   attachment,
   onRemove,
+  onEdit,
   compact = false,
   previewUrl,
+  posterUrl,
   progress,
 }: {
   attachment: Attachment
   /** 传了才显示删除按钮；详情页和摘要里不给删 */
   onRemove?: () => void
+  /** 编辑页链接卡片可选的微调标题/简介回调 */
+  onEdit?: () => void
   compact?: boolean
   /** 编辑页本地视频尚未传完时也可提前预览的 blob URL */
   previewUrl?: string
+  /** 编辑页本地刚提取的视频封面 blob URL */
+  posterUrl?: string
   /** 上传进度 0-100（仅上传中显示进度条） */
   progress?: number
 }) {
   const [videoOpen, setVideoOpen] = useState(false)
+  const [linkImgBroken, setLinkImgBroken] = useState(false)
+  const [posterBroken, setPosterBroken] = useState(false)
+
+  useEffect(() => {
+    setLinkImgBroken(false)
+  }, [attachment.image])
+
+  const posterSrc = posterUrl || (attachment.posterKey ? imageUrl(attachment.posterKey) : '')
+  useEffect(() => {
+    setPosterBroken(false)
+  }, [posterSrc])
 
   const isLink = attachment.kind === 'link'
   const isVideo = isVideoAttachment(attachment)
@@ -161,7 +178,7 @@ export function AttachmentCard({
     ? attachment.title || attachment.site || attachment.url
     : attachment.name || (isVideo ? '未命名视频' : '未命名文件')
 
-  const meta = isLink
+  const siteLabel = isLink
     ? attachment.site || (() => {
         try {
           return new URL(attachment.url).hostname
@@ -169,7 +186,9 @@ export function AttachmentCard({
           return attachment.url
         }
       })()
-    : kindLabel(attachment)
+    : ''
+
+  const meta = isLink ? siteLabel : kindLabel(attachment)
 
   const uploading = typeof progress === 'number' && progress < 100
   const enabled = isLink
@@ -178,7 +197,7 @@ export function AttachmentCard({
       ? Boolean(videoSrc)
       : Boolean(attachment.key)
 
-  // 详情抽屉里的视频：直接内嵌播放器，点一下就能播，不用再跳新标签页变下载
+  // 详情抽屉里的视频：直接内嵌播放器并挂首帧封面 poster，点一下就能播
   if (isVideo && !compact && !onRemove && videoSrc) {
     return (
       <div className="overflow-hidden rounded-xl border border-line bg-surface">
@@ -206,6 +225,7 @@ export function AttachmentCard({
         </div>
         <video
           src={videoSrc}
+          poster={posterSrc && !posterBroken ? posterSrc : undefined}
           controls
           playsInline
           preload="metadata"
@@ -224,12 +244,18 @@ export function AttachmentCard({
     openExternal(attachment)
   }
 
-  return (
-    <>
+  // 微信分享卡风格链接卡片（有封面图或简介时启用）
+  const hasLinkImage = isLink && Boolean(attachment.image) && !linkImgBroken
+  const hasLinkDesc = isLink && Boolean(attachment.desc)
+  if (isLink && (hasLinkImage || hasLinkDesc)) {
+    const descIncludesSite = hasLinkDesc && Boolean(siteLabel) && attachment.desc.includes(siteLabel)
+    const showSiteLine = !hasLinkDesc || (!compact && !descIncludesSite)
+
+    return (
       <div
         className={cn(
-          'group relative flex items-center gap-2.5 overflow-hidden rounded-lg border border-line bg-surface px-2.5',
-          compact ? 'py-1.5' : 'py-2',
+          'group relative overflow-hidden rounded-lg border border-line bg-surface px-3',
+          compact ? 'py-2' : 'py-2.5',
           enabled && 'cursor-pointer transition-colors hover:border-line-strong',
         )}
         role={enabled ? 'button' : undefined}
@@ -241,78 +267,279 @@ export function AttachmentCard({
             handleOpen()
           }
         }}
-        title={isLink ? attachment.url : attachment.name}
+        title={attachment.url}
       >
-        <span
-          className={cn(
-            'flex shrink-0 items-center justify-center rounded-md',
-            compact ? 'size-7' : 'size-9',
-            isLink || isVideo
-              ? 'bg-primary-soft text-primary-soft-fg'
-              : 'bg-surface-3 text-muted',
-          )}
-        >
-          {isLink ? (
-            <Link2 className={compact ? 'size-3.5' : 'size-4'} />
-          ) : isVideo ? (
-            <Play className={cn(compact ? 'size-3.5' : 'size-4', 'fill-current')} />
-          ) : (
-            <FileText className={compact ? 'size-3.5' : 'size-4'} />
-          )}
-        </span>
-
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] font-medium text-fg">{title}</p>
-          <p className="truncate text-[11.5px] text-subtle">
-            {uploading
-              ? `上传中 ${progress}% · ${meta}`
-              : !enabled
-                ? '还没传完'
-                : meta}
+        <div className="flex items-start justify-between gap-2">
+          <p
+            className={cn(
+              'line-clamp-2 flex-1 font-semibold leading-[1.35] text-fg',
+              compact ? 'text-[13px]' : 'text-[13.5px]',
+            )}
+          >
+            {title}
           </p>
+          {onEdit || onRemove ? (
+            <div
+              className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {onEdit ? (
+                <button
+                  type="button"
+                  aria-label="编辑链接标题与简介"
+                  title="编辑标题与简介"
+                  className="flex size-6 items-center justify-center rounded text-subtle hover:bg-surface-3 hover:text-fg"
+                  onClick={onEdit}
+                >
+                  <Pencil className="size-3" />
+                </button>
+              ) : null}
+              {onRemove ? (
+                <button
+                  type="button"
+                  aria-label="移除这个附件"
+                  title="移除"
+                  className="flex size-6 items-center justify-center rounded text-subtle hover:bg-surface-3 hover:text-danger-fg"
+                  onClick={onRemove}
+                >
+                  <X className="size-3.5" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
-        {onRemove ? (
-          <button
-            type="button"
-            aria-label="移除这个附件"
-            className="flex size-6 shrink-0 items-center justify-center rounded text-subtle opacity-0 transition-opacity hover:bg-surface-3 hover:text-danger-fg group-hover:opacity-100"
-            onClick={(e) => {
-              e.stopPropagation()
-              onRemove()
-            }}
-          >
-            <X className="size-3.5" />
-          </button>
-        ) : enabled ? (
-          isVideo ? (
-            <Play className="size-3.5 shrink-0 text-subtle" />
-          ) : (
-            <ExternalLink className="size-3.5 shrink-0 text-subtle" />
-          )
-        ) : null}
+        <div className="mt-1.5 flex items-start gap-2.5">
+          <div className="min-w-0 flex-1">
+            {hasLinkDesc ? (
+              <p
+                className={cn(
+                  'line-clamp-2 leading-[1.4] text-muted',
+                  compact ? 'text-[11.5px]' : 'text-[12px]',
+                )}
+              >
+                {attachment.desc}
+              </p>
+            ) : null}
+            {showSiteLine ? (
+              <p className="mt-1 flex items-center gap-1 truncate text-[11px] text-subtle">
+                <Link2 className="size-3 shrink-0" />
+                <span className="truncate">{siteLabel}</span>
+              </p>
+            ) : null}
+          </div>
 
-        {uploading ? (
-          <span
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-primary/15"
-            aria-hidden
-          >
-            <span
-              className="block h-full bg-primary transition-[width] duration-150"
-              style={{ width: `${Math.max(4, progress)}%` }}
+          {hasLinkImage ? (
+            <img
+              src={attachment.image}
+              alt=""
+              referrerPolicy="no-referrer"
+              loading="lazy"
+              onError={() => setLinkImgBroken(true)}
+              className={cn(
+                'shrink-0 rounded-md border border-line bg-surface-2 object-cover',
+                compact ? 'size-12' : 'size-14',
+              )}
             />
-          </span>
+          ) : null}
+        </div>
+      </div>
+    )
+  }
+
+  // 视频紧凑/编辑预览卡：左侧 16:10 封面缩略图 + 居中播放钮 + 时长角标
+  if (isVideo) {
+    const durLabel = formatVideoDuration(attachment.duration)
+    return (
+      <>
+        <div
+          className={cn(
+            'group relative flex items-center gap-2.5 overflow-hidden rounded-lg border border-line bg-surface px-2.5',
+            compact ? 'py-1.5' : 'py-2',
+            enabled && 'cursor-pointer transition-colors hover:border-line-strong',
+          )}
+          role={enabled ? 'button' : undefined}
+          tabIndex={enabled ? 0 : undefined}
+          onClick={handleOpen}
+          onKeyDown={(e) => {
+            if (enabled && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault()
+              handleOpen()
+            }
+          }}
+          title={attachment.name}
+        >
+          <div
+            className={cn(
+              'relative shrink-0 overflow-hidden rounded-md bg-gradient-to-br from-slate-800 to-slate-700',
+              compact ? 'h-[46px] w-[78px]' : 'h-[54px] w-[92px]',
+            )}
+          >
+            {posterSrc && !posterBroken ? (
+              <img
+                src={posterSrc}
+                alt=""
+                loading="lazy"
+                onError={() => setPosterBroken(true)}
+                className="size-full object-cover"
+              />
+            ) : (
+              <span className="flex size-full items-center justify-center text-white/25">
+                <Film className="size-5" />
+              </span>
+            )}
+            <span className="pointer-events-none absolute inset-0 bg-black/15" />
+            <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <span className="flex size-6 items-center justify-center rounded-full border border-white/50 bg-black/55 text-white shadow-xs">
+                <Play className="ml-0.5 size-3 fill-current" />
+              </span>
+            </span>
+            {durLabel ? (
+              <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/70 px-1 py-px font-mono text-[9.5px] leading-tight text-white tabular-nums">
+                {durLabel}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13px] font-medium text-fg">{title}</p>
+            <p className="truncate text-[11.5px] text-subtle">
+              {uploading
+                ? `上传中 ${progress}% · ${meta}`
+                : !enabled
+                  ? '还没传完'
+                  : meta}
+            </p>
+          </div>
+
+          {onRemove ? (
+            <button
+              type="button"
+              aria-label="移除这个附件"
+              className="flex size-6 shrink-0 items-center justify-center rounded text-subtle opacity-0 transition-opacity hover:bg-surface-3 hover:text-danger-fg group-hover:opacity-100"
+              onClick={(e) => {
+                e.stopPropagation()
+                onRemove()
+              }}
+            >
+              <X className="size-3.5" />
+            </button>
+          ) : enabled ? (
+            <Play className="size-3.5 shrink-0 text-subtle" />
+          ) : null}
+
+          {uploading ? (
+            <span
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-primary/15"
+              aria-hidden
+            >
+              <span
+                className="block h-full bg-primary transition-[width] duration-150"
+                style={{ width: `${Math.max(4, progress)}%` }}
+              />
+            </span>
+          ) : null}
+        </div>
+
+        {videoOpen && videoSrc ? (
+          <VideoModal
+            src={videoSrc}
+            title={title}
+            onClose={() => setVideoOpen(false)}
+          />
         ) : null}
+      </>
+    )
+  }
+
+  return (
+    <div
+      className={cn(
+        'group relative flex items-center gap-2.5 overflow-hidden rounded-lg border border-line bg-surface px-2.5',
+        compact ? 'py-1.5' : 'py-2',
+        enabled && 'cursor-pointer transition-colors hover:border-line-strong',
+      )}
+      role={enabled ? 'button' : undefined}
+      tabIndex={enabled ? 0 : undefined}
+      onClick={handleOpen}
+      onKeyDown={(e) => {
+        if (enabled && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault()
+          handleOpen()
+        }
+      }}
+      title={isLink ? attachment.url : attachment.name}
+    >
+      <span
+        className={cn(
+          'flex shrink-0 items-center justify-center rounded-md',
+          compact ? 'size-7' : 'size-9',
+          isLink
+            ? 'bg-primary-soft text-primary-soft-fg'
+            : 'bg-surface-3 text-muted',
+        )}
+      >
+        {isLink ? (
+          <Link2 className={compact ? 'size-3.5' : 'size-4'} />
+        ) : (
+          <FileText className={compact ? 'size-3.5' : 'size-4'} />
+        )}
+      </span>
+
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[13px] font-medium text-fg">{title}</p>
+        <p className="truncate text-[11.5px] text-subtle">
+          {uploading
+            ? `上传中 ${progress}% · ${meta}`
+            : !enabled
+              ? '还没传完'
+              : meta}
+        </p>
       </div>
 
-      {videoOpen && videoSrc ? (
-        <VideoModal
-          src={videoSrc}
-          title={title}
-          onClose={() => setVideoOpen(false)}
-        />
+      {onEdit || onRemove ? (
+        <div
+          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {onEdit && isLink ? (
+            <button
+              type="button"
+              aria-label="编辑链接标题与简介"
+              title="编辑标题与简介"
+              className="flex size-6 items-center justify-center rounded text-subtle hover:bg-surface-3 hover:text-fg"
+              onClick={onEdit}
+            >
+              <Pencil className="size-3" />
+            </button>
+          ) : null}
+          {onRemove ? (
+            <button
+              type="button"
+              aria-label="移除这个附件"
+              className="flex size-6 items-center justify-center rounded text-subtle hover:bg-surface-3 hover:text-danger-fg"
+              onClick={onRemove}
+            >
+              <X className="size-3.5" />
+            </button>
+          ) : null}
+        </div>
+      ) : enabled ? (
+        <ExternalLink className="size-3.5 shrink-0 text-subtle" />
       ) : null}
-    </>
+
+      {uploading ? (
+        <span
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-primary/15"
+          aria-hidden
+        >
+          <span
+            className="block h-full bg-primary transition-[width] duration-150"
+            style={{ width: `${Math.max(4, progress)}%` }}
+          />
+        </span>
+      ) : null}
+    </div>
   )
 }
 
@@ -328,7 +555,7 @@ export function AttachmentList({
   compact = false,
   onRemove,
 }: {
-  attachments: Attachment[]
+  attachments: (Attachment & { posterPreviewUrl?: string; previewUrl?: string })[]
   max?: number
   compact?: boolean
   onRemove?: (index: number) => void
@@ -339,12 +566,14 @@ export function AttachmentList({
   const rest = attachments.length - shown.length
 
   return (
-    <div className={cn('flex flex-col', compact ? 'gap-1' : 'gap-2')}>
+    <div className={cn('flex flex-col', compact ? 'gap-1.5' : 'gap-2')}>
       {shown.map((a, i) => (
         <AttachmentCard
           key={a.id || `${a.kind}-${i}`}
           attachment={a}
           compact={compact}
+          previewUrl={a.previewUrl}
+          posterUrl={a.posterPreviewUrl}
           onRemove={onRemove ? () => onRemove(i) : undefined}
         />
       ))}

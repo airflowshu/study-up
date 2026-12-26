@@ -135,34 +135,103 @@ function decodeEntities(s: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => {
+      const code = Number.parseInt(h, 16)
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+    })
+    .replace(/&#(\d+);/g, (_, d: string) => {
+      const code = Number(d)
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+    })
     .replace(/&amp;/g, '&')
-    .replace(/&#(\d+);/g, (_, d: string) => String.fromCharCode(Number(d)))
     .replace(/\s+/g, ' ')
     .trim()
 }
 
+function pickJsonLdImage(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim()
+  if (Array.isArray(raw) && raw.length > 0) return pickJsonLdImage(raw[0])
+  if (raw && typeof raw === 'object' && 'url' in raw) {
+    const u = (raw as { url?: unknown }).url
+    if (typeof u === 'string') return u.trim()
+  }
+  return ''
+}
+
+function extractJsonLd(html: string): { title: string; desc: string; image: string } {
+  let title = ''
+  let desc = ''
+  let image = ''
+  const re = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+  let m: RegExpExecArray | null
+  while ((m = re.exec(html))) {
+    const raw = (m[1] ?? '').trim()
+    if (!raw) continue
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      const list = Array.isArray(parsed) ? parsed : [parsed]
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const obj = item as Record<string, unknown>
+        if (!title) {
+          const t = obj.headline ?? obj.name
+          if (typeof t === 'string' && t.trim()) title = t.trim()
+        }
+        if (!desc && typeof obj.description === 'string' && obj.description.trim()) {
+          desc = obj.description.trim()
+        }
+        if (!image) {
+          image = pickJsonLdImage(obj.image)
+        }
+      }
+    } catch {
+      // 忽略畸形 JSON-LD
+    }
+    if (title && desc && image) break
+  }
+  return { title, desc, image }
+}
+
 function pick(html: string, finalUrl: URL): Preview {
   const meta = metaTags(html)
+  const ld = extractJsonLd(html)
   const titleTag = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? ''
 
   const title =
     decodeEntities(meta.get('og:title') ?? '') ||
     decodeEntities(meta.get('twitter:title') ?? '') ||
+    decodeEntities(ld.title) ||
     decodeEntities(titleTag)
 
   const desc =
     decodeEntities(meta.get('og:description') ?? '') ||
     decodeEntities(meta.get('description') ?? '') ||
-    decodeEntities(meta.get('twitter:description') ?? '')
+    decodeEntities(meta.get('twitter:description') ?? '') ||
+    decodeEntities(ld.desc)
 
   const site =
     decodeEntities(meta.get('og:site_name') ?? '') || finalUrl.hostname
 
-  let image = meta.get('og:image') ?? meta.get('twitter:image') ?? ''
+  let image =
+    meta.get('og:image') ??
+    meta.get('og:image:url') ??
+    meta.get('og:image:secure_url') ??
+    meta.get('twitter:image') ??
+    ld.image
+  if (!image) {
+    const linkImg = /<link\b[^>]*rel\s*=\s*["']?image_src["']?[^>]*>/i.exec(html)?.[0]
+    if (linkImg) {
+      image = /href\s*=\s*["']([^"']+)["']/i.exec(linkImg)?.[1] ?? ''
+    }
+  }
   if (image) {
     try {
-      image = new URL(decodeEntities(image), finalUrl).toString()
+      const resolved = new URL(decodeEntities(image), finalUrl)
+      image = resolved.protocol === 'http:' || resolved.protocol === 'https:'
+        ? resolved.toString()
+        : ''
     } catch {
       image = ''
     }

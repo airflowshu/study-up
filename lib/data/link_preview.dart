@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+
+const MethodChannel _linkPreviewChannel =
+    MethodChannel('com.shuge.homework_app/link_preview');
 
 /// 链接卡片的预览信息。
 ///
@@ -25,33 +30,54 @@ class LinkPreview {
       title.isEmpty && desc.isEmpty && site.isEmpty && image.isEmpty;
 }
 
-/// 抓取一次网页的 Open Graph 元信息。
+/// 抓取一次网页的预览信息（Open Graph / JSON-LD / 动态 SPA 渲染兜底）。
 ///
-/// 三条硬约束，缺一条就会在真实使用里出事：
-/// 1. **5 秒超时**——家长在编辑页等着，不能因为对方站点慢把发布卡住；
-/// 2. **只读前 256KB**——正文可能几 MB，元信息一定在 `<head>` 里；
-/// 3. **任何异常都返回 null**——链接可能是内网地址、可能 403、可能不是 HTML，
-///    这些都不是错误，只是没有预览而已。
+/// 两阶段策略：
+/// 1. **快速直拉 HTML（≤5s，≤256KB）**：公众号、文章站、带 OG 标签的页面 200ms 内直出；
+/// 2. **Android 离线 WebView 兜底（仅当静态结果缺封面/缺正文或命中 SPA 壳时触发）**：
+///    解决新东方分级阅读（plus.readingpro.cn）等纯前端 Vue/React 分享页
+///    静态 HTML 只有站点通用 `<title>`、课程名与封面图由接口异步渲染的问题。
+///
+/// 任何异常都返回已有静态结果或 null，绝不阻塞发布流程。
 Future<LinkPreview?> fetchLinkPreview(String url) async {
   final uri = Uri.tryParse(url.trim());
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
   if (uri.scheme != 'http' && uri.scheme != 'https') return null;
 
+  final fetched = await _fetchStaticPreview(uri);
+  final staticPreview = fetched?.preview;
+  final html = fetched?.html ?? '';
+
+  final needRendered = Platform.isAndroid &&
+      (staticPreview == null ||
+          looksLikeIncompleteSpa(staticPreview, html));
+
+  if (!needRendered) {
+    return (staticPreview == null || staticPreview.isEmpty)
+        ? null
+        : staticPreview;
+  }
+
+  final rendered = await _fetchRenderedPreviewAndroid(uri);
+  final merged = mergeLinkPreviews(staticPreview, rendered, uri);
+  return merged.isEmpty ? null : merged;
+}
+
+Future<({LinkPreview preview, String html})?> _fetchStaticPreview(
+    Uri uri) async {
   final client = http.Client();
   try {
     final req = http.Request('GET', uri)
       // 不少站点对非浏览器 UA 直接 403，用常见桌面 UA 兼容性最好
       ..headers['User-Agent'] =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/122.0 Safari/537.36'
+              '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
       ..headers['Accept'] =
           'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8'
       ..headers['Accept-Language'] = 'zh-CN,zh;q=0.9';
 
     final deadline = DateTime.now().add(const Duration(seconds: 5));
-    final res = await client
-        .send(req)
-        .timeout(const Duration(seconds: 5));
+    final res = await client.send(req).timeout(const Duration(seconds: 5));
     if (res.statusCode >= 400) return null;
 
     final contentType = (res.headers['content-type'] ?? '').toLowerCase();
@@ -79,12 +105,102 @@ Future<LinkPreview?> fetchLinkPreview(String url) async {
       unawaited(iter.cancel().catchError((Object _) {}));
     }
     final html = _decode(buf.takeBytes());
-    return _parse(html, uri);
+    return (preview: parseLinkPreviewHtml(html, uri), html: html);
   } catch (_) {
     return null;
   } finally {
     client.close();
   }
+}
+
+Future<LinkPreview?> _fetchRenderedPreviewAndroid(Uri uri) async {
+  try {
+    final raw = await _linkPreviewChannel
+        .invokeMethod<Map<Object?, Object?>>('fetchRenderedPreview', {
+      'url': uri.toString(),
+      'timeoutMs': 5500,
+    }).timeout(const Duration(seconds: 7));
+    if (raw == null) return null;
+    final title = _clean((raw['title'] as String?) ?? '');
+    final desc = _clean((raw['desc'] as String?) ?? '');
+    final site = _clean((raw['site'] as String?) ?? '');
+    final image = _resolveImageUrl((raw['image'] as String?) ?? '', uri);
+    final p = LinkPreview(title: title, desc: desc, site: site, image: image);
+    return p.isEmpty ? null : p;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 判断静态抓取结果是否不完整（常见于 Vue/React SPA 壳页，静态只有站点名而无课程标题与封面）。
+bool looksLikeIncompleteSpa(LinkPreview preview, String html) {
+  if (preview.isEmpty) return true;
+  if (preview.image.isNotEmpty && preview.title.isNotEmpty) return false;
+  if (preview.image.isEmpty && preview.desc.isEmpty) return true;
+  if (preview.image.isEmpty && _hasSpaShell(html)) return true;
+  return false;
+}
+
+bool _hasSpaShell(String html) {
+  if (html.isEmpty) return false;
+  if (RegExp(
+    r'''<div\b[^>]*\bid\s*=\s*["']?(?:app|root|__next|__nuxt)["']?''',
+    caseSensitive: false,
+  ).hasMatch(html)) {
+    return true;
+  }
+  return html.contains('webpackJsonp') ||
+      html.contains('chunk-vendors') ||
+      RegExp(
+        r'''<script\b[^>]*\btype\s*=\s*["']?module''',
+        caseSensitive: false,
+      ).hasMatch(html);
+}
+
+/// 合并静态 HTML 预览与 WebView 渲染结果：优先采用更具体的标题、简介与封面图。
+LinkPreview mergeLinkPreviews(
+  LinkPreview? staticPreview,
+  LinkPreview? rendered,
+  Uri pageUri,
+) {
+  if (rendered == null || rendered.isEmpty) {
+    return staticPreview ?? const LinkPreview();
+  }
+  if (staticPreview == null || staticPreview.isEmpty) {
+    return LinkPreview(
+      title: rendered.title,
+      desc: rendered.desc,
+      site: rendered.site.isEmpty ? pageUri.host : rendered.site,
+      image: rendered.image,
+    );
+  }
+
+  final title =
+      rendered.title.isNotEmpty ? rendered.title : staticPreview.title;
+  var desc = rendered.desc.isNotEmpty ? rendered.desc : staticPreview.desc;
+  final image =
+      rendered.image.isNotEmpty ? rendered.image : staticPreview.image;
+
+  var site = rendered.site;
+  if (site.isEmpty || site == pageUri.host) {
+    if (staticPreview.site.isNotEmpty && staticPreview.site != pageUri.host) {
+      site = staticPreview.site;
+    } else if (staticPreview.title.isNotEmpty &&
+        staticPreview.title != title) {
+      // 静态 <title> 往往就是品牌/站点名（如「新东方分级阅读」）
+      site = staticPreview.title;
+    } else if (site.isEmpty) {
+      site = pageUri.host;
+    }
+  }
+
+  if (desc.isEmpty &&
+      staticPreview.title.isNotEmpty &&
+      staticPreview.title != title) {
+    desc = staticPreview.title;
+  }
+
+  return LinkPreview(title: title, desc: desc, site: site, image: image);
 }
 
 /// 统一按 UTF-8 宽松解。
@@ -94,7 +210,8 @@ Future<LinkPreview?> fetchLinkPreview(String url) async {
 /// 为这点收益背上几十 KB 的字符表不划算。
 String _decode(Uint8List bytes) => utf8.decode(bytes, allowMalformed: true);
 
-LinkPreview _parse(String html, Uri pageUri) {
+/// 解析静态 HTML 的 OG / Twitter / JSON-LD / `<title>` 元信息。
+LinkPreview parseLinkPreviewHtml(String html, Uri pageUri) {
   final metas = <String, String>{};
 
   // 逐个 <meta ...> 标签解析：属性顺序各家不同，不能靠位置匹配
@@ -109,7 +226,10 @@ LinkPreview _parse(String html, Uri pageUri) {
     metas.putIfAbsent(k, () => content);
   }
 
-  String title = metas['og:title'] ?? metas['twitter:title'] ?? '';
+  final ld = _extractJsonLd(html);
+
+  String title =
+      metas['og:title'] ?? metas['twitter:title'] ?? ld.title;
   if (title.isEmpty) {
     final t = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false)
         .firstMatch(html);
@@ -119,25 +239,23 @@ LinkPreview _parse(String html, Uri pageUri) {
   final desc = metas['og:description'] ??
       metas['twitter:description'] ??
       metas['description'] ??
-      '';
+      ld.desc;
 
-  var image = _entities(
-    metas['og:image'] ??
-        metas['og:image:url'] ??
-        metas['twitter:image'] ??
-        '',
-  ).trim();
-  // 相对路径要补全，畸形 og:image 或非 http(s) 协议直接丢弃封面而不影响文字预览
-  if (image.isNotEmpty) {
-    try {
-      final resolved = pageUri.resolve(image);
-      image = (resolved.scheme == 'http' || resolved.scheme == 'https')
-          ? resolved.toString()
-          : '';
-    } catch (_) {
-      image = '';
+  var rawImage = metas['og:image'] ??
+      metas['og:image:url'] ??
+      metas['og:image:secure_url'] ??
+      metas['twitter:image'] ??
+      ld.image;
+  if (rawImage.isEmpty) {
+    final linkImg = RegExp(
+      r'''<link\b[^>]*rel\s*=\s*["']?image_src["']?[^>]*>''',
+      caseSensitive: false,
+    ).firstMatch(html);
+    if (linkImg != null) {
+      rawImage = _attr(linkImg.group(0) ?? '', 'href') ?? '';
     }
   }
+  final image = _resolveImageUrl(_entities(rawImage), pageUri);
 
   final site = metas['og:site_name'] ?? pageUri.host;
 
@@ -147,6 +265,68 @@ LinkPreview _parse(String html, Uri pageUri) {
     site: _clean(site),
     image: image,
   );
+}
+
+String _resolveImageUrl(String raw, Uri pageUri) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return '';
+  try {
+    final resolved = pageUri.resolve(trimmed);
+    return (resolved.scheme == 'http' || resolved.scheme == 'https')
+        ? resolved.toString()
+        : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+({String title, String desc, String image}) _extractJsonLd(String html) {
+  var title = '';
+  var desc = '';
+  var image = '';
+  final re = RegExp(
+    r'''<script\b[^>]*type\s*=\s*["']application/ld\+json["'][^>]*>([\s\S]*?)</script>''',
+    caseSensitive: false,
+  );
+  for (final m in re.allMatches(html)) {
+    final raw = (m.group(1) ?? '').trim();
+    if (raw.isEmpty) continue;
+    try {
+      final decoded = jsonDecode(raw);
+      final items = decoded is List ? decoded : [decoded];
+      for (final item in items) {
+        if (item is! Map) continue;
+        if (title.isEmpty) {
+          final t = item['headline'] ?? item['name'];
+          if (t is String && t.trim().isNotEmpty) title = t.trim();
+        }
+        if (desc.isEmpty) {
+          final d = item['description'];
+          if (d is String && d.trim().isNotEmpty) desc = d.trim();
+        }
+        if (image.isEmpty) {
+          image = _pickJsonLdImage(item['image']);
+        }
+      }
+    } catch (_) {
+      // 畸形 JSON-LD 忽略即可
+    }
+    if (title.isNotEmpty && desc.isNotEmpty && image.isNotEmpty) break;
+  }
+  return (title: title, desc: desc, image: image);
+}
+
+String _pickJsonLdImage(Object? raw) {
+  if (raw is String) return raw.trim();
+  if (raw is Map) {
+    final u = raw['url'];
+    if (u is String) return u.trim();
+  }
+  if (raw is List && raw.isNotEmpty) {
+    return _pickJsonLdImage(raw.first);
+  }
+  return '';
 }
 
 /// 取标签里的某个属性值，单双引号都认。
@@ -178,7 +358,8 @@ String _entities(String s) {
     (m) {
       final hex = m.group(1);
       final dec = m.group(2);
-      final code = hex != null ? int.tryParse(hex, radix: 16) : int.tryParse(dec ?? '');
+      final code =
+          hex != null ? int.tryParse(hex, radix: 16) : int.tryParse(dec ?? '');
       if (code == null || code <= 0 || code > 0x10FFFF) return m.group(0)!;
       return String.fromCharCode(code);
     },
@@ -196,4 +377,23 @@ String? extractUrl(String text) {
   // 句末标点常被一起带进来
   url = url.replaceFirst(RegExp(r'[.,;:!?]+$'), '');
   return url;
+}
+
+/// 从带文案的分享文本中提取附带标题提示（去掉 URL 与常见「链接：」引导词）。
+/// 例：「我发现了一堂好课《Peter's Hungry!(1)》 https://plus.readingpro.cn/...」
+/// → 「我发现了一堂好课《Peter's Hungry!(1)》」
+String extractTitleHint(String text, String url) {
+  if (text.trim().isEmpty || url.trim().isEmpty) return '';
+  final withoutUrl = text
+      .replaceFirst(url, ' ')
+      .replaceAll(RegExp(r'https?://\S+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  final cleaned = withoutUrl
+      .replaceFirst(
+          RegExp(r'^(?:链接|网址|分享链接|点击链接|地址)\s*[:：]\s*'), '')
+      .replaceFirst(RegExp(r'[:：,，、\-—|]+\s*$'), '')
+      .trim();
+  if (cleaned.length < 2) return '';
+  return cleaned.length > 120 ? cleaned.substring(0, 120) : cleaned;
 }

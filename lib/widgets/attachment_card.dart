@@ -11,7 +11,9 @@ import '../core/theme.dart';
 import '../core/utils.dart';
 import '../data/cloud/cloud_api.dart';
 import '../data/cloud/cloud_config.dart';
+import '../data/video_poster_service.dart';
 import '../models/models.dart';
+import 'image_grid.dart';
 import 'video_player_page.dart';
 
 /// 正在下载的附件 key 集合，供卡片展示局部加载状态、避免用户连点重复下载。
@@ -50,6 +52,14 @@ class AttachmentCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final a = attachment;
+    if (a.isVideo) {
+      return _VideoAttachmentCard(
+        attachment: a,
+        dense: dense,
+        enabled: enabled,
+        onTap: onTap,
+      );
+    }
     return Material(
       color: AppColors.card,
       borderRadius: BorderRadius.circular(AppRadius.sm),
@@ -153,85 +163,155 @@ class AttachmentCard extends StatelessWidget {
     );
   }
 
-  /// 链接：左标题/描述/站点 + 右侧缩略图。
+  /// 链接：微信分享卡片风格（上方完整双行标题 + 下方左简介/站点 + 右圆角方图封面）。
+  /// 若为老数据无封面无描述，则保持紧凑两行布局，不留大块空白。
   Widget _buildLink(BuildContext context) {
-    final thumb = dense ? 44.0 : 52.0;
-    final decodeW =
-        (thumb * MediaQuery.devicePixelRatioOf(context)).round().clamp(64, 512);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
+    final title = attachment.title.isEmpty ? attachment.url : attachment.title;
+    final siteLabel = attachment.site.isEmpty
+        ? _hostOf(attachment.url)
+        : attachment.site;
+    final hasImage = attachment.image.isNotEmpty;
+    final hasDesc = attachment.desc.isNotEmpty;
+    final hasRichContent = hasImage || hasDesc;
+
+    if (!hasRichContent) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            title,
+            maxLines: dense ? 1 : 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: dense ? AppText.label : 14,
+              height: 1.35,
+              fontWeight: FontWeight.w500,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Row(
             children: [
-              Text(
-                attachment.title.isEmpty ? attachment.url : attachment.title,
-                maxLines: dense ? 1 : 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: dense ? AppText.label : 14,
-                  height: 1.35,
-                  fontWeight: FontWeight.w500,
-                  color: AppColors.textPrimary,
-                ),
-              ),
-              if (attachment.desc.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  attachment.desc,
+              Icon(Icons.link_rounded, size: 12, color: AppColors.textTertiary),
+              const SizedBox(width: 3),
+              Expanded(
+                child: Text(
+                  siteLabel,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: AppText.caption,
-                    height: 1.3,
-                    color: AppColors.textSecondary,
+                    color: AppColors.textTertiary,
                   ),
                 ),
-              ],
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  Icon(Icons.link_rounded,
-                      size: 12, color: AppColors.textTertiary),
-                  const SizedBox(width: 3),
-                  Expanded(
-                    child: Text(
-                      attachment.site.isEmpty
-                          ? _hostOf(attachment.url)
-                          : attachment.site,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: AppText.caption,
-                        color: AppColors.textTertiary,
-                      ),
-                    ),
-                  ),
-                ],
               ),
             ],
           ),
-        ),
-        if (attachment.image.isNotEmpty) ...[
-          const SizedBox(width: AppSpace.sm),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(AppRadius.xs),
-            child: Image.network(
-              attachment.image,
-              width: thumb,
-              height: thumb,
-              cacheWidth: decodeW,
-              fit: BoxFit.cover,
-              // 外站图随时可能挂：加载失败就退回一个中性占位，
-              // 不能让一片"破图"留在作业正文里
-              errorBuilder: (_, __, ___) => _thumbPlaceholder(thumb),
-              loadingBuilder: (ctx, child, progress) =>
-                  progress == null ? child : _thumbPlaceholder(thumb),
-            ),
-          ),
         ],
+      );
+    }
+
+    final thumb = dense ? 52.0 : 62.0;
+    final decodeW =
+        (thumb * MediaQuery.devicePixelRatioOf(context)).round().clamp(96, 512);
+    // 简介里已经包含站点名（如「【新东方分级阅读】...」）时，列表摘要里不再重复拼一遍站点行
+    final descIncludesSite = hasDesc &&
+        siteLabel.isNotEmpty &&
+        attachment.desc.contains(siteLabel);
+    final showSiteLine = !hasDesc || (!dense && !descIncludesSite);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: dense ? 13.5 : 14.5,
+            height: 1.35,
+            fontWeight: FontWeight.w600,
+            color: AppColors.textPrimary,
+          ),
+        ),
+        SizedBox(height: dense ? 5 : 7),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (hasDesc)
+                    Text(
+                      attachment.desc,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: dense ? 11.5 : 12.5,
+                        height: 1.4,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  if (showSiteLine) ...[
+                    if (hasDesc) const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.link_rounded,
+                          size: 12,
+                          color: AppColors.textTertiary,
+                        ),
+                        const SizedBox(width: 3),
+                        Expanded(
+                          child: Text(
+                            siteLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: AppText.caption,
+                              color: AppColors.textTertiary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (hasImage) ...[
+              const SizedBox(width: AppSpace.sm + 2),
+              Container(
+                width: thumb,
+                height: thumb,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: AppColors.border,
+                    width: 0.5,
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Image.network(
+                  attachment.image,
+                  width: thumb,
+                  height: thumb,
+                  cacheWidth: decodeW,
+                  fit: BoxFit.cover,
+                  // 外站图随时可能挂：加载失败就退回一个中性占位，
+                  // 不能让一片"破图"留在作业正文里
+                  errorBuilder: (_, __, ___) => _thumbPlaceholder(thumb),
+                  loadingBuilder: (ctx, child, progress) =>
+                      progress == null ? child : _thumbPlaceholder(thumb),
+                ),
+              ),
+            ],
+          ],
+        ),
       ],
     );
   }
@@ -285,6 +365,463 @@ class AttachmentCard extends StatelessWidget {
   String _hostOf(String url) {
     final host = Uri.tryParse(url)?.host ?? '';
     return host.isEmpty ? url : host;
+  }
+}
+
+/// 视频附件预览卡：
+/// - `dense == true`（列表摘要）：左侧 16:10 缩略图 + 居中播放钮 + 时长角标，右侧文件名与大小；
+/// - `dense == false`（详情页 / 编辑页）：16:9 视觉封面卡片 + 居中磨砂播放按钮 + 时长角标 + 底部信息栏。
+///
+/// 封面解析优先级：
+/// 1. 家长本机刚生成的 `posterLocalPath`；
+/// 2. 云端已同步的 `posterKey`（走 [CloudImageCache] 永久落盘）；
+/// 3. 历史无 `posterKey` 视频：走 [VideoPosterCache] 按需提取一帧并落盘缓存。
+class _VideoAttachmentCard extends StatefulWidget {
+  const _VideoAttachmentCard({
+    required this.attachment,
+    required this.dense,
+    required this.enabled,
+    this.onTap,
+  });
+
+  final Attachment attachment;
+  final bool dense;
+  final bool enabled;
+  final VoidCallback? onTap;
+
+  @override
+  State<_VideoAttachmentCard> createState() => _VideoAttachmentCardState();
+}
+
+class _VideoAttachmentCardState extends State<_VideoAttachmentCard> {
+  File? _posterFile;
+  int _probedDuration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _initPosterSync();
+    if (_posterFile == null) _resolvePosterAsync();
+  }
+
+  @override
+  void didUpdateWidget(covariant _VideoAttachmentCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldA = oldWidget.attachment;
+    final newA = widget.attachment;
+    if (oldA.posterLocalPath != newA.posterLocalPath ||
+        oldA.posterKey != newA.posterKey ||
+        oldA.key != newA.key ||
+        oldA.localPath != newA.localPath) {
+      _posterFile = null;
+      _probedDuration = 0;
+      _initPosterSync();
+      if (_posterFile == null) _resolvePosterAsync();
+    }
+  }
+
+  void _initPosterSync() {
+    final a = widget.attachment;
+    if (a.posterKey.isNotEmpty) {
+      final hit = CloudImageCache.peek(a.posterKey);
+      if (hit != null) {
+        _posterFile = hit;
+        return;
+      }
+    }
+    final fallbackHit = VideoPosterCache.peek(a);
+    if (fallbackHit != null) {
+      _posterFile = fallbackHit;
+      _probedDuration = VideoPosterCache.durationOf(a);
+    }
+  }
+
+  Future<void> _resolvePosterAsync() async {
+    final a = widget.attachment;
+    final sig = '${a.posterLocalPath}|${a.posterKey}|${a.key}|${a.localPath}';
+
+    if (a.posterLocalPath.isNotEmpty) {
+      final local = File(a.posterLocalPath);
+      if (await local.exists() && await local.length() > 0) {
+        if (!mounted || !_sameSig(sig)) return;
+        setState(() => _posterFile = local);
+        return;
+      }
+    }
+
+    if (a.posterKey.isNotEmpty) {
+      final cached = await CloudImageCache.get(a.posterKey);
+      if (!mounted || !_sameSig(sig)) return;
+      if (cached != null) {
+        setState(() => _posterFile = cached);
+        return;
+      }
+    }
+
+    // 兼容历史未带 posterKey 的视频：提取一帧关键帧并缓存在本机
+    final extracted = await VideoPosterCache.getOrExtract(a);
+    if (!mounted || !_sameSig(sig)) return;
+    final dur = VideoPosterCache.durationOf(a);
+    if (extracted != null || dur > 0) {
+      setState(() {
+        if (extracted != null) _posterFile = extracted;
+        if (dur > 0) _probedDuration = dur;
+      });
+    }
+  }
+
+  bool _sameSig(String sig) {
+    final a = widget.attachment;
+    return sig == '${a.posterLocalPath}|${a.posterKey}|${a.key}|${a.localPath}';
+  }
+
+  int get _effectiveDuration => widget.attachment.duration > 0
+      ? widget.attachment.duration
+      : _probedDuration;
+
+  String _metaText() {
+    final parts = <String>['视频'];
+    final dur = _effectiveDuration;
+    if (dur > 0) parts.add(formatClock(dur));
+    if (widget.attachment.size > 0) {
+      parts.add(formatBytes(widget.attachment.size));
+    }
+    return parts.join(' · ');
+  }
+
+  Widget _posterPlaceholder({required bool dense}) {
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF1E293B), Color(0xFF334155)],
+        ),
+      ),
+      child: Center(
+        child: Icon(
+          Icons.movie_creation_outlined,
+          size: dense ? 20 : 34,
+          color: Colors.white.withValues(alpha: 0.22),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPosterMedia(BuildContext context, {required int decodeWidth}) {
+    final file = _posterFile;
+    if (file == null) return _posterPlaceholder(dense: widget.dense);
+    return Image.file(
+      file,
+      fit: BoxFit.cover,
+      cacheWidth: decodeWidth,
+      errorBuilder: (_, __, ___) => _posterPlaceholder(dense: widget.dense),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final a = widget.attachment;
+    final title = a.name.isEmpty ? '未命名视频' : a.name;
+    final dur = _effectiveDuration;
+    final durLabel = dur > 0 ? formatClock(dur) : '';
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final tap = widget.enabled
+        ? (widget.onTap ?? () => openAttachment(context, a))
+        : null;
+
+    if (widget.dense) {
+      final decodeW = (84 * dpr).round().clamp(120, 480);
+      return Material(
+        color: AppColors.card,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: InkWell(
+          onTap: tap,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          child: Container(
+            padding: const EdgeInsets.all(AppSpace.sm),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(AppRadius.xs),
+                  child: SizedBox(
+                    width: 84,
+                    height: 50,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _buildPosterMedia(context, decodeWidth: decodeW),
+                        ColoredBox(
+                          color: Colors.black.withValues(alpha: 0.16),
+                        ),
+                        Center(
+                          child: Container(
+                            width: 26,
+                            height: 26,
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.54),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.55),
+                                width: 1,
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.play_arrow_rounded,
+                              size: 16,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                        if (durLabel.isNotEmpty)
+                          Positioned(
+                            right: 4,
+                            bottom: 3,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.72),
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                              child: Text(
+                                durLabel,
+                                style: const TextStyle(
+                                  fontSize: 9.5,
+                                  height: 1.15,
+                                  fontWeight: FontWeight.w500,
+                                  color: Colors.white,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: AppSpace.sm + 2),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: AppText.label,
+                          height: 1.35,
+                          fontWeight: FontWeight.w500,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        _metaText(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: AppText.caption,
+                          color: AppColors.textTertiary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final decodeW = (440 * dpr).round().clamp(360, 1080);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Material(
+          color: AppColors.card,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: tap,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AspectRatio(
+                      aspectRatio: 16 / 9,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _buildPosterMedia(context, decodeWidth: decodeW),
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Colors.black.withValues(alpha: 0.08),
+                                  Colors.transparent,
+                                  Colors.black.withValues(alpha: 0.42),
+                                ],
+                                stops: const [0.0, 0.45, 1.0],
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: Container(
+                              width: 52,
+                              height: 52,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.52),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.55),
+                                  width: 1.4,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.play_arrow_rounded,
+                                size: 32,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: 10,
+                            top: 10,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.50),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.videocam_rounded,
+                                    size: 12,
+                                    color: Colors.white,
+                                  ),
+                                  SizedBox(width: 3),
+                                  Text(
+                                    '视频',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      height: 1.1,
+                                      fontWeight: FontWeight.w500,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (durLabel.isNotEmpty)
+                            Positioned(
+                              right: 10,
+                              bottom: 8,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.68),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  durLabel,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    height: 1.1,
+                                    fontWeight: FontWeight.w500,
+                                    color: Colors.white,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AppSpace.md,
+                        vertical: AppSpace.sm + 1,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    height: 1.35,
+                                    fontWeight: FontWeight.w500,
+                                    color: AppColors.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  _metaText(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: AppText.caption,
+                                    color: AppColors.textTertiary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: AppSpace.sm),
+                          Icon(
+                            Icons.play_circle_outline_rounded,
+                            size: 19,
+                            color: AppColors.primary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
