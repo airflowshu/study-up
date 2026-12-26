@@ -529,6 +529,7 @@ describe('孩子完成作业反向 FCM 推送家长端', () => {
     assert.equal(msg1.notification.body, '口算题卡第 5 页')
     assert.equal(msg1.android.notification.channel_id, 'homework_done')
     assert.equal(msg1.android.notification.tag, `hw_done:${childId}:${today}`)
+    assert.equal(msg1.android.notification.proxy, 'ALLOW')
 
     // 2. 重复 PATCH is_done=true（如网络重试）不得重复推送
     const dupDone = await app.inject({

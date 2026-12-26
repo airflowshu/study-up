@@ -60,6 +60,13 @@ export interface FcmMessagePayload {
         channel_id: string
         tag: string
         sound: string
+        /**
+         * FCM 官方代理通知：允许 GMS 通过 Android Notification Delegation 直接代发通知，
+         * 无需先解冻/拉起 App 进程。可显著解决澎湃 OS 国行版 Greezer 墓碑冻结拦截
+         * `com.google.android.c2dm.intent.RECEIVE` 广播导致后台收不到弹窗的问题。
+         * App 在前台时仍按原有机制走 `onMessage` 回调。
+         */
+        proxy?: 'ALLOW' | 'DENY' | 'IF_PRIORITY_LOWERED'
       }
     }
   }
@@ -450,6 +457,7 @@ export function buildHomeworkDoneNotification(
           channel_id: ANDROID_DONE_CHANNEL_ID,
           tag: `hw_done:${hw.child_id}:${hw.date}`,
           sound: 'default',
+          proxy: 'ALLOW',
         },
       },
     },
@@ -496,6 +504,7 @@ export function buildHomeworkReminderNotification(
           channel_id: ANDROID_CHANNEL_ID,
           tag: `hw_remind:${hw.id}`,
           sound: 'default',
+          proxy: 'ALLOW',
         },
       },
     },
@@ -561,6 +570,7 @@ export function buildHomeworkNotification(
           channel_id: ANDROID_CHANNEL_ID,
           tag,
           sound: 'default',
+          proxy: 'ALLOW',
         },
       },
     },
@@ -653,6 +663,7 @@ export async function notifyNewHomeworks(
       )
 
       const staleTokens: string[] = []
+      let okCount = 0
       await Promise.all(
         tokenRes.rows.map(async ({ token }) => {
           const payload = buildHomeworkNotification(
@@ -663,7 +674,9 @@ export async function notifyNewHomeworks(
           )
           try {
             const outcome = await sender(payload, effectiveCreds)
-            if (!outcome.ok) {
+            if (outcome.ok) {
+              okCount += 1
+            } else {
               if (outcome.invalidToken) {
                 staleTokens.push(token)
               }
@@ -686,6 +699,18 @@ export async function notifyNewHomeworks(
           }
         }),
       )
+
+      if (okCount > 0) {
+        log?.info(
+          {
+            homeworkId: latest.id,
+            childId: latest.child_id,
+            subject: latest.subject,
+            delivered: okCount,
+          },
+          '已发送新作业孩子端 FCM 推送',
+        )
+      }
 
       if (staleTokens.length > 0) {
         await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [
@@ -790,6 +815,7 @@ export async function notifyHomeworkCompleted(
       const doneCount = Number(statsRes.rows[0]?.done_count ?? 1) || 1
 
       const staleTokens: string[] = []
+      let okCount = 0
       await Promise.all(
         tokenRes.rows.map(async ({ token }) => {
           const payload = buildHomeworkDoneNotification(
@@ -801,7 +827,9 @@ export async function notifyHomeworkCompleted(
           )
           try {
             const outcome = await sender(payload, effectiveCreds)
-            if (!outcome.ok) {
+            if (outcome.ok) {
+              okCount += 1
+            } else {
               if (outcome.invalidToken) staleTokens.push(token)
               log?.warn(
                 {
@@ -822,6 +850,20 @@ export async function notifyHomeworkCompleted(
           }
         }),
       )
+
+      if (okCount > 0) {
+        log?.info(
+          {
+            homeworkId: latest.id,
+            childId: latest.child_id,
+            subject: latest.subject,
+            doneCount,
+            totalCount,
+            delivered: okCount,
+          },
+          '已发送作业完成家长端 FCM 推送',
+        )
+      }
 
       if (staleTokens.length > 0) {
         await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [
