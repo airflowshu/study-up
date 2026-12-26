@@ -132,6 +132,7 @@ class _ChildShellState extends State<ChildShell> {
     if (state == null || child == null || state.role != Role.child) return;
 
     final target = pending.target;
+    if (target.isDoneNotice) return;
     if (target.childId.isNotEmpty && target.childId != child.id) return;
 
     _openingPush = true;

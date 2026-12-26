@@ -1,9 +1,9 @@
 /**
- * 孩子端设备推送令牌登记与注销。
+ * 孩子端与家长端设备推送令牌登记与注销。
  *
- * 强制要求 `role === 'child'`：
- * 家长手机上点「一键预览孩子端」时云端令牌仍是家长身份，
- * 由服务端挡住，绝不会把家长手机误登记成接收新作业推送的设备。
+ * - 孩子端（`role === 'child'`）：绑定 `child_id`，用于接收家长布置的新作业与定时二次提醒；
+ * - 家长端（`role === 'parent'`）：`child_id = NULL`，用于接收全家孩子标记作业完成的通知。
+ * 家长手机点「一键预览孩子端」时云端令牌仍是家长身份，绝不会被误登记成接收孩子新作业推送的设备。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { requireAuth } from '../auth/guard.js'
@@ -29,15 +29,27 @@ function normalizeToken(raw: unknown): string {
 }
 
 export async function pushRoutes(app: FastifyInstance): Promise<void> {
-  // ---- 登记 / 刷新当前孩子设备的 FCM 令牌 ----
+  // ---- 登记 / 刷新当前设备的 FCM 令牌（孩子端收新作业与提醒，家长端收完成通知） ----
   app.put(
     '/v1/push/token',
     { preHandler: requireAuth },
     async (req, reply) => {
       const auth = req.auth
       if (!auth) throw unauthorized()
-      if (auth.role !== 'child' || !auth.childId) {
-        throw forbidden('仅孩子端登录态可以登记推送令牌')
+
+      let role: 'parent' | 'child'
+      let childId: string | null
+      if (auth.role === 'child') {
+        if (!auth.childId) {
+          throw forbidden('孩子端登录态缺少孩子标识')
+        }
+        role = 'child'
+        childId = auth.childId
+      } else if (auth.role === 'parent') {
+        role = 'parent'
+        childId = null
+      } else {
+        throw forbidden('当前身份不允许登记推送令牌')
       }
 
       const body = (req.body ?? {}) as { token?: unknown; platform?: unknown }
@@ -49,18 +61,19 @@ export async function pushRoutes(app: FastifyInstance): Promise<void> {
       const now = Date.now()
 
       await pool.query(
-        `INSERT INTO push_tokens (token, family_id, child_id, device_id, platform, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)
+        `INSERT INTO push_tokens (token, family_id, role, child_id, device_id, platform, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
          ON CONFLICT (token) DO UPDATE
            SET family_id  = EXCLUDED.family_id,
+               role       = EXCLUDED.role,
                child_id   = EXCLUDED.child_id,
                device_id  = EXCLUDED.device_id,
                platform   = EXCLUDED.platform,
                updated_at = EXCLUDED.updated_at`,
-        [token, auth.familyId, auth.childId, dev, platform, now],
+        [token, auth.familyId, role, childId, dev, platform, now],
       )
 
-      // 同一台设备轮换了新 FCM token：清掉该设备残留的旧 token，避免同一台平板连收两份
+      // 同一台设备轮换了新 FCM token 或切换角色：清掉该设备残留的旧 token，避免同设备重复/串角色收推送
       if (dev) {
         await pool.query(
           `DELETE FROM push_tokens WHERE device_id = $1 AND token <> $2`,

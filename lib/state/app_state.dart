@@ -177,17 +177,32 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void queueForegroundPush(PushHomeworkTarget target) {
-    if (_disposed || role != Role.child) return;
-    final c = loggedChild;
-    if (c == null) return;
-    if (target.childId.isNotEmpty && target.childId != c.id) return;
-    // 前台收到新作业立刻静默拉取，让列表无感更新
-    unawaited(syncNow());
-    _foregroundPushNotice = ForegroundPushNotice(
-      seq: ++_foregroundPushSeq,
-      target: target,
-    );
-    notifyListeners();
+    if (_disposed) return;
+    if (role == Role.child && !_isParentPreview) {
+      if (target.isDoneNotice) return;
+      final c = loggedChild;
+      if (c == null) return;
+      if (target.childId.isNotEmpty && target.childId != c.id) return;
+      // 前台收到新作业立刻静默拉取，让列表无感更新
+      unawaited(syncNow());
+      _foregroundPushNotice = ForegroundPushNotice(
+        seq: ++_foregroundPushSeq,
+        target: target,
+      );
+      notifyListeners();
+      return;
+    }
+
+    if (role == Role.parent && family != null) {
+      if (!target.isDoneNotice) return;
+      // 家长前台收到孩子完成作业通知：静默刷新状态并弹出快捷查看条
+      unawaited(syncNow());
+      _foregroundPushNotice = ForegroundPushNotice(
+        seq: ++_foregroundPushSeq,
+        target: target,
+      );
+      notifyListeners();
+    }
   }
 
   void consumeForegroundPushNotice(int seq) {
@@ -198,14 +213,23 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _syncPushRegistration({String? knownToken}) async {
     if (_disposed || !ready) return;
-    if (role != Role.child || _isParentPreview) return;
-    final c = loggedChild;
-    if (c == null) return;
-    if (!await ensureCloudSession()) return;
-    await PushService.instance.ensureRegisteredForChild(
-      childId: c.id,
-      knownToken: knownToken,
-    );
+    if (role == Role.child && !_isParentPreview) {
+      final c = loggedChild;
+      if (c == null) return;
+      if (!await ensureCloudSession()) return;
+      await PushService.instance.ensureRegisteredForChild(
+        childId: c.id,
+        knownToken: knownToken,
+      );
+      return;
+    }
+    if (role == Role.parent && family != null) {
+      if (!await ensureCloudSession()) return;
+      await PushService.instance.ensureRegisteredForParent(
+        familyId: family!.id,
+        knownToken: knownToken,
+      );
+    }
   }
 
   Child? get activeChild {
@@ -466,7 +490,13 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // 而家长从角色页切回来时只改了本地 role。这里顺手把会话补上，
     // 别等第一次同步失败才在顶部挂一条「登录已失效」。
     if (r == Role.parent) {
-      unawaited(ensureCloudSession().catchError((Object _) => false));
+      unawaited(
+        ensureCloudSession()
+            .then((ok) {
+              if (ok) return _syncPushRegistration();
+            })
+            .catchError((Object _) {}),
+      );
     }
   }
 
@@ -861,8 +891,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     syncStamp++;
     notifyListeners();
     // 若启动时离线导致 FCM 令牌尚未登记，趁网络恢复后的第一次同步顺手补登
-    if (role == Role.child &&
-        !_isParentPreview &&
+    if ((role == Role.parent || (role == Role.child && !_isParentPreview)) &&
         SyncService.instance.phase == SyncPhase.done) {
       unawaited(_syncPushRegistration());
     }

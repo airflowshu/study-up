@@ -22,6 +22,7 @@ import { pool } from '../db/pool.js'
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
 const ANDROID_CHANNEL_ID = 'homework_new'
+const ANDROID_DONE_CHANNEL_ID = 'homework_done'
 /** 同一孩子同一天连发多科时的标题汇总窗口（15 分钟）。 */
 const MERGE_WINDOW_MS = 15 * 60 * 1000
 /** 超过该时长仍未触发的历史提醒不再补推，避免旧作业被取消勾选后突然冒出几天前的提醒。 */
@@ -41,13 +42,15 @@ export interface FcmMessagePayload {
       body: string
     }
     data: {
-      type: 'homework_new'
-      event?: 'new' | 'reminder'
+      type: 'homework_new' | 'homework_done'
+      event?: 'new' | 'reminder' | 'done'
       homework_id: string
       child_id: string
       date: string
       subject: string
       merged_count: string
+      total_count?: string
+      child_name?: string
     }
     android: {
       priority: 'HIGH'
@@ -384,6 +387,75 @@ function reminderCollapseKeyOf(homeworkId: string): string {
   return `hw_rem_${digest}`
 }
 
+function doneCollapseKeyOf(childId: string, date: string): string {
+  const digest = createHash('sha1').update(`done:${childId}:${date}`).digest('hex').slice(0, 16)
+  return `hw_done_${digest}`
+}
+
+/**
+ * 构造孩子完成作业后的家长端 FCM 通知负载。
+ *
+ * - 同一孩子同一天的完成通知共用 Android `tag`（`hw_done:<childId>:<date>`）与 `collapse_key`：
+ *   孩子连续勾选多科时，家长通知栏就地刷新进度（如 `1/3` → `2/3` → `已完成全部作业（共 3 项）`），不刷屏。
+ * - `data.homework_id` 指向刚完成的这一条作业，家长点开通知直接切到对应孩子并打开作业详情。
+ */
+export function buildHomeworkDoneNotification(
+  hw: HomeworkRowForPush,
+  childName: string,
+  progress: { doneCount: number; totalCount: number },
+  token: string,
+  today: string = todayDateKey(),
+): FcmMessagePayload {
+  const name = childName.trim() || '孩子'
+  const subject = (hw.subject || '作业').trim()
+  const dateSuffix = formatDateSuffix(hw.date, today)
+  const excerpt = buildExcerpt(hw)
+  const totalCount = Math.max(progress.totalCount, 1)
+  const doneCount = Math.min(Math.max(progress.doneCount, 1), totalCount)
+  const allDone = doneCount >= totalCount
+
+  let title: string
+  let body: string
+  if (allDone && totalCount > 1) {
+    title = `${name}已完成全部作业（共 ${totalCount} 项）${dateSuffix}`
+    body = `刚完成 ${subject}：${excerpt}`
+  } else if (allDone) {
+    title = `${name}已完成 · ${subject}${dateSuffix}`
+    body = `${hw.date === today ? '今日作业已全部完成' : '当日作业已全部完成'} · ${excerpt}`
+  } else {
+    title = `${name}已完成 · ${subject}（${doneCount}/${totalCount}）${dateSuffix}`
+    body = excerpt
+  }
+
+  return {
+    message: {
+      token,
+      notification: { title, body },
+      data: {
+        type: 'homework_done',
+        event: 'done',
+        homework_id: hw.id,
+        child_id: hw.child_id,
+        date: hw.date,
+        subject,
+        merged_count: String(doneCount),
+        total_count: String(totalCount),
+        child_name: name,
+      },
+      android: {
+        priority: 'HIGH',
+        ttl: '86400s',
+        collapse_key: doneCollapseKeyOf(hw.child_id, hw.date),
+        notification: {
+          channel_id: ANDROID_DONE_CHANNEL_ID,
+          tag: `hw_done:${hw.child_id}:${hw.date}`,
+          sound: 'default',
+        },
+      },
+    },
+  }
+}
+
 /**
  * 构造单条作业的定时二次提醒 FCM 负载。
  *
@@ -560,7 +632,7 @@ export async function notifyNewHomeworks(
   for (const latest of latestByGroup.values()) {
     try {
       const tokenRes = await pool.query<{ token: string }>(
-        `SELECT token FROM push_tokens WHERE family_id = $1 AND child_id = $2`,
+        `SELECT token FROM push_tokens WHERE family_id = $1 AND role = 'child' AND child_id = $2`,
         [latest.family_id, latest.child_id],
       )
       if (tokenRes.rows.length === 0) continue
@@ -631,6 +703,142 @@ export async function notifyNewHomeworks(
 }
 
 /**
+ * 孩子端标记作业完成（从 is_done=false 变为 is_done=true）后调用，反向推送通知家长设备。
+ *
+ * 规则：
+ * - 未配置 FCM 凭据（且未注入测试 sender）时直接跳过；
+ * - 跳过已删除行；不过滤过去日期（孩子补完昨天的作业同样值得通知家长）；
+ * - 同一批次更新多条时按 `(child_id, date)` 合并为最新一条，汇总当日已完成/总条数进度；
+ * - 自动清理 FCM 返回的永久失效令牌，绝不阻塞主请求。
+ */
+export async function notifyHomeworkCompleted(
+  rows: Array<Record<string, unknown>>,
+  log?: FastifyBaseLogger,
+): Promise<void> {
+  const creds = loadFcmCredentials()
+  const sender = customSender ?? (creds ? defaultSendFcm : null)
+  if (!sender) return
+
+  const effectiveCreds: FcmCredentials = creds ?? {
+    projectId: 'test-project',
+    clientEmail: 'test@example.com',
+    privateKey: '',
+  }
+
+  const today = todayDateKey()
+  const latestByGroup = new Map<string, HomeworkRowForPush>()
+  for (const raw of rows) {
+    if (raw['is_deleted'] === true || raw['is_done'] !== true) continue
+    const id = typeof raw['id'] === 'string' ? raw['id'] : ''
+    const childId = typeof raw['child_id'] === 'string' ? raw['child_id'] : ''
+    const familyId = typeof raw['family_id'] === 'string' ? raw['family_id'] : ''
+    const date = typeof raw['date'] === 'string' ? raw['date'] : ''
+    if (!id || !childId || !familyId || !date) continue
+
+    const doneAt =
+      typeof raw['done_at'] === 'number' || typeof raw['done_at'] === 'string'
+        ? Number(raw['done_at'])
+        : Date.now()
+    const item: HomeworkRowForPush = {
+      id,
+      child_id: childId,
+      family_id: familyId,
+      date,
+      subject: typeof raw['subject'] === 'string' ? raw['subject'] : '',
+      content: typeof raw['content'] === 'string' ? raw['content'] : '',
+      images: raw['images'],
+      attachments: raw['attachments'],
+      created_at: doneAt,
+      is_deleted: false,
+    }
+    const key = `${familyId}:${childId}:${date}`
+    const prev = latestByGroup.get(key)
+    if (!prev || Number(item.created_at) >= Number(prev.created_at)) {
+      latestByGroup.set(key, item)
+    }
+  }
+
+  if (latestByGroup.size === 0) return
+
+  for (const latest of latestByGroup.values()) {
+    try {
+      const tokenRes = await pool.query<{ token: string }>(
+        `SELECT token FROM push_tokens WHERE family_id = $1 AND role = 'parent'`,
+        [latest.family_id],
+      )
+      if (tokenRes.rows.length === 0) continue
+
+      const [childRes, statsRes] = await Promise.all([
+        pool.query<{ name: string }>(
+          `SELECT name FROM children WHERE id = $1 AND family_id = $2 LIMIT 1`,
+          [latest.child_id, latest.family_id],
+        ),
+        pool.query<{ total_count: string; done_count: string }>(
+          `SELECT COUNT(*)::text AS total_count,
+                  COUNT(*) FILTER (WHERE is_done = TRUE)::text AS done_count
+             FROM homework
+            WHERE family_id = $1
+              AND child_id = $2
+              AND date = $3
+              AND is_deleted = FALSE`,
+          [latest.family_id, latest.child_id, latest.date],
+        ),
+      ])
+
+      const childName = childRes.rows[0]?.name ?? '孩子'
+      const totalCount = Number(statsRes.rows[0]?.total_count ?? 1) || 1
+      const doneCount = Number(statsRes.rows[0]?.done_count ?? 1) || 1
+
+      const staleTokens: string[] = []
+      await Promise.all(
+        tokenRes.rows.map(async ({ token }) => {
+          const payload = buildHomeworkDoneNotification(
+            latest,
+            childName,
+            { doneCount, totalCount },
+            token,
+            today,
+          )
+          try {
+            const outcome = await sender(payload, effectiveCreds)
+            if (!outcome.ok) {
+              if (outcome.invalidToken) staleTokens.push(token)
+              log?.warn(
+                {
+                  homeworkId: latest.id,
+                  childId: latest.child_id,
+                  status: outcome.status,
+                  invalidToken: outcome.invalidToken ?? false,
+                  error: outcome.error,
+                },
+                '作业完成家长端 FCM 推送失败',
+              )
+            }
+          } catch (err) {
+            log?.warn(
+              { err, homeworkId: latest.id, childId: latest.child_id },
+              '作业完成家长端 FCM 推送异常',
+            )
+          }
+        }),
+      )
+
+      if (staleTokens.length > 0) {
+        await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [
+          staleTokens,
+        ])
+        log?.info({ count: staleTokens.length }, '已清理失效家长端 FCM 令牌')
+      }
+    } catch (err) {
+      log?.warn(
+        { err, homeworkId: latest.id, childId: latest.child_id },
+        '准备作业完成推送时出错',
+      )
+    }
+  }
+}
+
+/**
  * 扫描并触发所有到点的作业定时提醒（原子认领，防重复推送）。
  *
  * 规则：
@@ -685,7 +893,7 @@ export async function dispatchDueHomeworkReminders(
   for (const hw of claimed.rows) {
     try {
       const tokenRes = await pool.query<{ token: string }>(
-        `SELECT token FROM push_tokens WHERE family_id = $1 AND child_id = $2`,
+        `SELECT token FROM push_tokens WHERE family_id = $1 AND role = 'child' AND child_id = $2`,
         [hw.family_id, hw.child_id],
       )
       if (tokenRes.rows.length === 0) continue

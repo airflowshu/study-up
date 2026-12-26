@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { conflict, unauthorized } from '../errors.js'
 import { attachAuth, requireAuth } from '../auth/guard.js'
 import { pool } from '../db/pool.js'
-import { notifyNewHomeworks } from '../push/fcm.js'
+import { notifyHomeworkCompleted, notifyNewHomeworks } from '../push/fcm.js'
 import {
   buildDelete,
   buildInsert,
@@ -119,7 +119,55 @@ export async function restRoutes(app: FastifyInstance): Promise<void> {
       const built = buildUpdate(table, query, patch, auth)
 
       try {
+        // 孩子把作业标成已完成前，先查出哪些匹配行原本是未完成，避免重复重试 PATCH 造成重复推送
+        let previouslyUndoneIds: Set<string> | null = null
+        if (
+          table.name === 'homework' &&
+          auth.role === 'child' &&
+          patch['is_done'] === true
+        ) {
+          const probe = buildSelect(
+            table,
+            {
+              ...query,
+              select: ['id', 'is_done', 'is_deleted'],
+              order: [],
+              limit: 500,
+            },
+            auth,
+          )
+          const preRes = await pool.query<{
+            id: string
+            is_done: boolean
+            is_deleted: boolean
+          }>(probe.text, probe.values)
+          previouslyUndoneIds = new Set(
+            preRes.rows
+              .filter((r) => !r.is_done && !r.is_deleted)
+              .map((r) => r.id),
+          )
+        }
+
         const res = await pool.query(built.text, built.values)
+
+        // 孩子新打勾完成作业：异步推送 FCM 通知家长设备，不阻塞打勾响应
+        if (
+          previouslyUndoneIds &&
+          previouslyUndoneIds.size > 0 &&
+          res.rows.length > 0
+        ) {
+          const newlyCompleted = (res.rows as Array<Record<string, unknown>>).filter(
+            (r) =>
+              typeof r['id'] === 'string' &&
+              previouslyUndoneIds!.has(r['id'] as string) &&
+              r['is_done'] === true &&
+              r['is_deleted'] !== true,
+          )
+          if (newlyCompleted.length > 0) {
+            void notifyHomeworkCompleted(newlyCompleted, req.log)
+          }
+        }
+
         // 家长软删孩子时顺手清掉他名下设备的推送令牌，避免孤儿令牌残留
         if (
           table.name === 'children' &&
@@ -133,7 +181,7 @@ export async function restRoutes(app: FastifyInstance): Promise<void> {
           if (ids.length > 0) {
             void pool
               .query(
-                'DELETE FROM push_tokens WHERE family_id = $1 AND child_id = ANY($2::text[])',
+                "DELETE FROM push_tokens WHERE family_id = $1 AND role = 'child' AND child_id = ANY($2::text[])",
                 [auth.familyId, ids],
               )
               .catch(() => {})
