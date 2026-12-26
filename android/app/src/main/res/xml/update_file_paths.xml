@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 应用内下载的新版本 APK 存放在私有缓存目录的 apk_updates/ 下，无需存储权限 -->
+    <cache-path name="apk_updates" path="apk_updates/" />
+    <files-path name="apk_updates_files" path="apk_updates/" />
+</paths>

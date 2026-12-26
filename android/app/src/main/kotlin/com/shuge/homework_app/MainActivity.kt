@@ -4,21 +4,41 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.max
@@ -37,8 +57,13 @@ import kotlin.math.max
 class MainActivity : FlutterActivity() {
     private val channelName = "com.shuge.homework_app/clipboard"
     private val wakelockChannelName = "com.shuge.homework_app/wakelock"
+    private val updaterChannelName = "com.shuge.homework_app/updater"
+    private val mediaChannelName = "com.shuge.homework_app/media"
+    private val linkPreviewChannelName = "com.shuge.homework_app/link_preview"
     private val worker = Executors.newSingleThreadExecutor()
+    private val mediaExecutor = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
+    private val activePreviewWebViews = HashSet<WebView>()
 
     private val imgSrcRegex =
         Regex("""<img[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -49,29 +74,45 @@ class MainActivity : FlutterActivity() {
     }
 
     /**
-     * 预建 Android 8+ 通知渠道 `homework_new`（与服务端 FCM payload 的 channel_id 对齐）。
+     * 预建 Android 8+ 通知渠道（与服务端 FCM payload 的 channel_id 对齐）：
+     *  - `homework_new` ：家长布置新作业 / 定时二次提醒（孩子端接收）
+     *  - `homework_done`：孩子标记作业完成（家长端接收）
      *
-     * 必须设为 IMPORTANCE_HIGH：否则澎湃/Android 13+ 上收到的新作业通知只会静默折叠进状态栏，
-     * 不会弹横幅提醒孩子。渠道创建是幂等的，已存在时由系统保持用户的个性化设置。
+     * 必须设为 IMPORTANCE_HIGH：否则澎湃/Android 13+ 上收到的通知只会静默折叠进状态栏，
+     * 不会弹横幅提醒。渠道创建是幂等的，已存在时由系统保持用户的个性化设置。
      */
     private fun ensureHomeworkNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val channel = NotificationChannel(
+        val newChannel = NotificationChannel(
             "homework_new",
             "新作业通知",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "家长布置新作业时发送提醒"
+            description = "家长布置新作业或定时提醒时发送通知"
             enableVibration(true)
             setShowBadge(true)
         }
-        nm.createNotificationChannel(channel)
+        val doneChannel = NotificationChannel(
+            "homework_done",
+            "作业完成通知",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "孩子标记作业完成时通知家长"
+            enableVibration(true)
+            setShowBadge(true)
+        }
+        nm.createNotificationChannel(newChannel)
+        nm.createNotificationChannel(doneChannel)
     }
 
     override fun onDestroy() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        for (wv in activePreviewWebViews.toList()) {
+            disposePreviewWebView(wv)
+        }
         worker.shutdown()
+        mediaExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -118,6 +159,75 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(null)
                         }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updaterChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "canInstallPackages" -> result.success(canInstallPackages())
+                    "openInstallSettings" -> result.success(openInstallSettings())
+                    "inspectApk" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        if (path.isEmpty() || worker.isShutdown) {
+                            result.success(mapOf("valid" to false, "error" to "文件路径为空"))
+                        } else {
+                            worker.execute {
+                                val info = try {
+                                    inspectApk(path)
+                                } catch (e: Throwable) {
+                                    mapOf(
+                                        "valid" to false,
+                                        "error" to (e.message ?: "解析安装包失败"),
+                                    )
+                                }
+                                main.post { result.success(info) }
+                            }
+                        }
+                    }
+                    "installApk" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        result.success(installApk(path))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, mediaChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "extractVideoPreview" -> {
+                        val source = call.argument<String>("source") ?: ""
+                        val isUrl = call.argument<Boolean>("isUrl") ?: false
+                        val outputPath = call.argument<String>("outputPath") ?: ""
+                        val maxWidth = (call.argument<Int>("maxWidth") ?: 640).coerceIn(160, 1280)
+                        if (source.isEmpty() || mediaExecutor.isShutdown) {
+                            result.success(mapOf("duration" to 0, "posterPath" to ""))
+                        } else {
+                            mediaExecutor.execute {
+                                val data = try {
+                                    extractVideoPreview(source, isUrl, outputPath, maxWidth)
+                                } catch (_: Throwable) {
+                                    mapOf("duration" to 0, "posterPath" to "")
+                                }
+                                main.post { result.success(data) }
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, linkPreviewChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "fetchRenderedPreview" -> {
+                        val url = (call.argument<String>("url") ?: "").trim()
+                        val timeoutMs = (call.argument<Int>("timeoutMs") ?: 5500)
+                            .coerceIn(1500, 10000)
+                        fetchRenderedPreview(url, timeoutMs, result)
                     }
                     else -> result.notImplemented()
                 }
@@ -357,6 +467,680 @@ class MainActivity : FlutterActivity() {
         val cutoff = System.currentTimeMillis() - 3L * 24 * 3600 * 1000
         dir.listFiles()?.forEach { f ->
             if (f.isFile && f.lastModified() < cutoff) f.delete()
+        }
+    }
+
+    // ---------------- 应用内更新安装 ----------------
+
+    private fun canInstallPackages(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    private fun openInstallSettings(): Boolean {
+        return try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                )
+            } else {
+                Intent(Settings.ACTION_SECURITY_SETTINGS)
+            }.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            try {
+                val fallback = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    /**
+     * 安装前在后台线程校验 APK：文件完整性（SHA-256）、包名、versionCode，
+     * 并比对下载包与当前已安装版本的签名证书，提前发现「测试版→正式版」签名冲突。
+     */
+    private fun inspectApk(path: String): Map<String, Any> {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) {
+            return mapOf("valid" to false, "error" to "安装包文件不存在")
+        }
+
+        val sha256 = computeFileSha256(file)
+        val apkInfo = readArchivePackageInfo(path)
+            ?: return mapOf(
+                "valid" to false,
+                "sha256" to sha256,
+                "error" to "安装包已损坏或未下载完整",
+            )
+
+        val apkPkg = apkInfo.packageName ?: ""
+        val apkVersionCode = versionCodeOf(apkInfo)
+        val apkVersionName = apkInfo.versionName ?: ""
+
+        val installedInfo = readInstalledPackageInfo()
+        val installedVersionCode = installedInfo?.let { versionCodeOf(it) } ?: 0L
+        val installedCerts = installedInfo?.let { extractSignerDigests(it) } ?: emptySet()
+        val apkCerts = extractSignerDigests(apkInfo)
+
+        // 仅当两边都成功读出证书且无交集时判定签名冲突，避免旧 ROM 读不出 v2 证书时误报
+        val signatureMismatch = installedCerts.isNotEmpty() &&
+            apkCerts.isNotEmpty() &&
+            installedCerts.intersect(apkCerts).isEmpty()
+
+        return mapOf(
+            "valid" to true,
+            "sha256" to sha256,
+            "packageName" to apkPkg,
+            "installedPackageName" to packageName,
+            "packageMismatch" to (apkPkg.isNotEmpty() && apkPkg != packageName),
+            "versionCode" to apkVersionCode,
+            "versionName" to apkVersionName,
+            "installedVersionCode" to installedVersionCode,
+            "signatureMismatch" to signatureMismatch,
+        )
+    }
+
+    private fun installApk(path: String): Map<String, Any> {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) {
+            return mapOf("status" to "missing", "message" to "安装包文件不存在")
+        }
+        if (!canInstallPackages()) {
+            return mapOf("status" to "need_permission")
+        }
+        return try {
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.update_provider",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+            mapOf("status" to "launched")
+        } catch (e: Throwable) {
+            mapOf(
+                "status" to "error",
+                "message" to (e.message ?: "无法拉起系统安装器"),
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readArchivePackageInfo(path: String): PackageInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    path,
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                packageManager.getPackageArchiveInfo(
+                    path,
+                    PackageManager.GET_SIGNING_CERTIFICATES,
+                )
+            } else {
+                packageManager.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readInstalledPackageInfo(): PackageInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(
+                        PackageManager.GET_SIGNING_CERTIFICATES.toLong(),
+                    ),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES,
+                )
+            } else {
+                packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCodeOf(info: PackageInfo): Long {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSignerDigests(info: PackageInfo): Set<String> {
+        val rawSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val s = info.signingInfo ?: return emptySet()
+            if (s.hasMultipleSigners()) s.apkContentsSigners else s.signingCertificateHistory
+        } else {
+            info.signatures
+        } ?: return emptySet()
+
+        val out = HashSet<String>(rawSigners.size)
+        for (sig in rawSigners) {
+            val bytes = sig?.toByteArray() ?: continue
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            out.add(digest.joinToString("") { "%02x".format(it) })
+        }
+        return out
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    // ---------------- 视频封面与时长提取 ----------------
+
+    /**
+     * 使用系统内置 MediaMetadataRetriever 提取视频时长与代表帧（0.5s 处关键帧，避开片头黑屏），
+     * 按 [maxWidth] 等比缩放后以 JPEG 原子写入 [outputPath]。本地文件与远端 URL 通用。
+     */
+    private fun extractVideoPreview(
+        source: String,
+        isUrl: Boolean,
+        outputPath: String,
+        maxWidth: Int,
+    ): Map<String, Any> {
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (isUrl) {
+                retriever.setDataSource(source, HashMap<String, String>())
+            } else {
+                val file = File(source)
+                if (!file.isFile || file.length() <= 0L) {
+                    return mapOf("duration" to 0, "posterPath" to "")
+                }
+                retriever.setDataSource(source)
+            }
+            val durMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val durationSec = if (durMs > 0L) ((durMs + 500L) / 1000L).toInt() else 0
+
+            val timeUs = if (durMs >= 1000L) 500_000L else 0L
+            var bmp: Bitmap? = null
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    val origW = retriever
+                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                        ?.toIntOrNull() ?: 0
+                    val origH = retriever
+                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                        ?.toIntOrNull() ?: 0
+                    val rot = retriever
+                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                        ?.toIntOrNull() ?: 0
+                    val dispW = if (rot == 90 || rot == 270) origH else origW
+                    val dispH = if (rot == 90 || rot == 270) origW else origH
+                    if (dispW > 0 && dispH > 0) {
+                        val targetW = maxWidth.coerceAtMost(dispW).coerceAtLeast(1)
+                        val targetH = ((dispH.toLong() * targetW) / dispW)
+                            .toInt()
+                            .coerceAtLeast(1)
+                        bmp = retriever.getScaledFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            targetW,
+                            targetH,
+                        )
+                    }
+                }
+                if (bmp == null) {
+                    bmp = retriever.getFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    )
+                }
+                if (bmp == null && timeUs > 0L) {
+                    bmp = retriever.getFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    )
+                }
+
+                var savedPath = ""
+                if (bmp != null && outputPath.isNotEmpty()) {
+                    var scaled: Bitmap? = null
+                    try {
+                        scaled = if (max(bmp.width, bmp.height) > maxWidth) {
+                            scaleTo(bmp, maxWidth)
+                        } else {
+                            bmp
+                        }
+                        val targetFile = File(outputPath)
+                        targetFile.parentFile?.mkdirs()
+                        val tmpFile = File("$outputPath.part")
+                        FileOutputStream(tmpFile).use { fos ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                        }
+                        if (tmpFile.length() > 0L) {
+                            if (targetFile.exists()) targetFile.delete()
+                            if (tmpFile.renameTo(targetFile)) {
+                                savedPath = targetFile.absolutePath
+                            }
+                        } else {
+                            tmpFile.delete()
+                        }
+                    } finally {
+                        if (scaled != null && scaled !== bmp) scaled.recycle()
+                    }
+                }
+                return mapOf("duration" to durationSec, "posterPath" to savedPath)
+            } finally {
+                bmp?.recycle()
+            }
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    // ---------------- SPA 链接渲染预览 ----------------
+
+    /**
+     * 使用不可见的离线尺寸 WebView 正常加载前端单页应用（如新东方分级阅读、课程分享页等），
+     * 等接口数据渲染到 DOM 后提取标题、副标题与封面图。
+     *
+     * 防护措施：
+     *  - 仅放行 http/https，拦截一切自定义 scheme（readingprotoc://、weixin://、intent://）
+     *    及应用商店下载跳转，绝不误唤起第三方 App；
+     *  - 屏蔽 JS alert/confirm/prompt，防止脚本弹窗卡死；
+     *  - 挂在不可见/不可交互层上获得真实视口尺寸（触发 v-lazy 等懒加载），完成或超时后立即销毁。
+     */
+    private fun fetchRenderedPreview(
+        url: String,
+        timeoutMs: Int,
+        result: MethodChannel.Result,
+    ) {
+        val parsed = try {
+            Uri.parse(url)
+        } catch (_: Throwable) {
+            null
+        }
+        val scheme = (parsed?.scheme ?: "").lowercase()
+        if (parsed == null || (scheme != "http" && scheme != "https") || parsed.host.isNullOrEmpty()) {
+            result.success(null)
+            return
+        }
+
+        main.post {
+            if (isFinishing || isDestroyed) {
+                result.success(null)
+                return@post
+            }
+
+            val webView = try {
+                WebView(this)
+            } catch (_: Throwable) {
+                result.success(null)
+                return@post
+            }
+
+            var finished = false
+            var bestPayload: Map<String, String>? = null
+            val scheduled = ArrayList<Runnable>()
+
+            fun finish(payload: Map<String, String>?) {
+                if (finished) return
+                finished = true
+                for (r in scheduled) main.removeCallbacks(r)
+                scheduled.clear()
+                disposePreviewWebView(webView)
+                result.success(payload)
+            }
+
+            val extractScript = """
+                (function() {
+                  try { window.dispatchEvent(new Event('scroll')); } catch (e) {}
+                  function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+                  function meta(keys) {
+                    for (var i = 0; i < keys.length; i++) {
+                      var el = document.querySelector('meta[property="' + keys[i] + '"], meta[name="' + keys[i] + '"]');
+                      if (el && el.content && clean(el.content)) return clean(el.content);
+                    }
+                    return '';
+                  }
+                  function absUrl(u) {
+                    u = clean(u);
+                    if (!u || /^data:/i.test(u) || /^blob:/i.test(u)) return '';
+                    if (/^(?:undefined|null)(?:[/?#]|$)/i.test(u)) return '';
+                    if (/\/(?:undefined|null)(?:\?|$)/i.test(u)) return '';
+                    try {
+                      var r = new URL(u, location.href).href;
+                      return /^https?:\/\//i.test(r) ? r : '';
+                    } catch (e) { return ''; }
+                  }
+
+                  var docTitle = clean(document.title);
+                  var ogTitle = meta(['og:title', 'twitter:title']);
+                  var ogDesc = meta(['og:description', 'twitter:description', 'description']);
+                  var ogSite = meta(['og:site_name']);
+                  var ogImg = absUrl(meta(['og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image']));
+
+                  var heading = '';
+                  var hSelectors = [
+                    '[class*="bookTitle" i]',
+                    '[class*="book-title" i]',
+                    '[class*="courseTitle" i]',
+                    '[class*="lessonTitle" i]',
+                    '[class*="article-title" i]',
+                    '[class*="articleTitle" i]',
+                    'article h1',
+                    'main h1',
+                    'h1',
+                    '[class*="title" i]'
+                  ];
+                  var badTextRe = /^(?:《\s*》|《\s*undefined\s*》|正在加载|加载中|loading\.{0,3}|打开\s*app|下载\s*app|点击右上角)$/i;
+                  for (var s = 0; s < hSelectors.length && !heading; s++) {
+                    var els = document.querySelectorAll(hSelectors[s]);
+                    for (var j = 0; j < els.length; j++) {
+                      var el = els[j];
+                      if (el.closest && el.closest('[style*="display: none"], [style*="display:none"]')) continue;
+                      var t = clean(el.innerText || el.textContent);
+                      if (!t || t.length < 2 || t.length > 140) continue;
+                      if (badTextRe.test(t)) continue;
+                      if (t.replace(/[《》「」【】\[\]()（）\s]/g, '').length < 2) continue;
+                      heading = t;
+                      break;
+                    }
+                  }
+
+                  var bodyDesc = '';
+                  var dSelectors = [
+                    '[class*="bookDesc" i]',
+                    '[class*="courseDesc" i]',
+                    '[class*="subTitle" i]',
+                    '[class*="subtitle" i]',
+                    '[class*="summary" i]',
+                    '[class*="desc" i]',
+                    '[class*="appText" i] p',
+                    'article p',
+                    'main p'
+                  ];
+                  for (var ds = 0; ds < dSelectors.length && !bodyDesc; ds++) {
+                    var dels = document.querySelectorAll(dSelectors[ds]);
+                    for (var dj = 0; dj < dels.length; dj++) {
+                      var dt = clean(dels[dj].innerText || dels[dj].textContent);
+                      if (!dt || dt.length < 4 || dt.length > 200) continue;
+                      if (dt === heading || dt === docTitle || badTextRe.test(dt)) continue;
+                      if (/点击右上角|用浏览器打开/.test(dt)) continue;
+                      bodyDesc = dt;
+                      break;
+                    }
+                  }
+
+                  var bestImg = ogImg;
+                  if (!bestImg) {
+                    var badImgRe = /(?:playbtn|downloadbtn|shareplay|applogo|study_icon|jiesuo|sharepic|arrow|qrcode|qr_code|spinner|loading|favicon|avatar|badge|\bbtn\b|button|icon\.|\.svg(?:\?|$))/i;
+                    var imgs = document.querySelectorAll('img');
+                    var bestScore = -1;
+                    for (var k = 0; k < imgs.length; k++) {
+                      var im = imgs[k];
+                      if (im.closest && im.closest('[style*="display: none"], [style*="display:none"]')) continue;
+                      var raw = im.currentSrc || im.getAttribute('src') || im.getAttribute('data-src') || im.getAttribute('data-original') || im.getAttribute('data-lazy-src') || '';
+                      var u = absUrl(raw);
+                      if (!u) continue;
+                      var cls = (im.className && typeof im.className === 'string' ? im.className : '') + ' ' + (im.id || '');
+                      if (badImgRe.test(u) || badImgRe.test(cls)) continue;
+                      var score = 10;
+                      if (/(?:bookimg|cover|poster|thumb|banner|course|lesson|pic)/i.test(cls)) score += 100;
+                      var w = im.naturalWidth || im.clientWidth || 0;
+                      var h = im.naturalHeight || im.clientHeight || 0;
+                      if (w > 0 && h > 0) {
+                        if (w < 60 || h < 60) continue;
+                        score += Math.min(w, 600) / 10;
+                      }
+                      if (score > bestScore) {
+                        bestScore = score;
+                        bestImg = u;
+                      }
+                    }
+                  }
+
+                  var finalTitle = ogTitle || heading || docTitle;
+                  var finalSite = ogSite || (heading && docTitle && heading !== docTitle ? docTitle : location.hostname);
+                  var finalDesc = ogDesc;
+                  if (!finalDesc) {
+                    if (docTitle && finalTitle !== docTitle && bodyDesc) {
+                      finalDesc = '【' + docTitle + '】' + bodyDesc;
+                    } else if (bodyDesc) {
+                      finalDesc = bodyDesc;
+                    } else if (docTitle && finalTitle !== docTitle) {
+                      finalDesc = docTitle;
+                    }
+                  }
+
+                  var ready = !!(bestImg && (ogTitle || heading));
+                  return {
+                    title: finalTitle.slice(0, 200),
+                    desc: finalDesc.slice(0, 300),
+                    site: finalSite.slice(0, 100),
+                    image: bestImg.slice(0, 1000),
+                    ready: ready
+                  };
+                })();
+            """.trimIndent()
+
+            fun probeDom(isFinal: Boolean) {
+                if (finished) return
+                try {
+                    webView.evaluateJavascript(extractScript) { raw ->
+                        if (finished) return@evaluateJavascript
+                        val obj = parseEvalJsonObject(raw)
+                        if (obj != null) {
+                            val title = obj.optString("title", "").trim()
+                            val desc = obj.optString("desc", "").trim()
+                            val site = obj.optString("site", "").trim()
+                            val image = obj.optString("image", "").trim()
+                            val ready = obj.optBoolean("ready", false)
+                            if (title.isNotEmpty() || desc.isNotEmpty() || image.isNotEmpty()) {
+                                val candidate = mapOf(
+                                    "title" to title,
+                                    "desc" to desc,
+                                    "site" to site,
+                                    "image" to image,
+                                )
+                                val prev = bestPayload
+                                val prevScore = (if (prev?.get("image").isNullOrEmpty()) 0 else 2) +
+                                    (if (prev?.get("desc").isNullOrEmpty()) 0 else 1) +
+                                    (if (prev?.get("title").isNullOrEmpty()) 0 else 1)
+                                val curScore = (if (image.isEmpty()) 0 else 2) +
+                                    (if (desc.isEmpty()) 0 else 1) +
+                                    (if (title.isEmpty()) 0 else 1)
+                                if (prev == null || curScore >= prevScore) {
+                                    bestPayload = candidate
+                                }
+                            }
+                            if (ready) {
+                                finish(bestPayload)
+                                return@evaluateJavascript
+                            }
+                        }
+                        if (isFinal) finish(bestPayload)
+                    }
+                } catch (_: Throwable) {
+                    if (isFinal) finish(bestPayload)
+                }
+            }
+
+            fun schedule(delayMs: Long, action: () -> Unit) {
+                val r = Runnable { action() }
+                scheduled.add(r)
+                main.postDelayed(r, delayMs)
+            }
+
+            webView.settings.apply {
+                @Suppress("SetJavaScriptEnabled")
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
+                mediaPlaybackRequiresUserGesture = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                // 桌面 Chrome UA：避开部分 H5 页检测到 Android/iPad 后自动触发深链或重定向
+                userAgentString =
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            }
+            // 保持 VISIBLE + alpha=0 + 移出视口，确保 Chromium WebView 不进入后台节流，
+            // 让 IntersectionObserver / v-lazy 等懒加载图片正常触发，同时完全不可见、不可点击
+            webView.visibility = View.VISIBLE
+            webView.alpha = 0f
+            webView.isFocusable = false
+            webView.isFocusableInTouchMode = false
+            webView.isClickable = false
+            webView.translationX = -10000f
+            webView.importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+
+            webView.webChromeClient = object : WebChromeClient() {
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: JsPromptResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+            }
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val u = request?.url ?: return true
+                    val s = (u.scheme ?: "").lowercase()
+                    if (s != "http" && s != "https") return true
+                    val host = (u.host ?: "").lowercase()
+                    val path = (u.path ?: "").lowercase()
+                    if (host.contains("appgallery.huawei.com") ||
+                        host.contains("apps.apple.com") ||
+                        host.contains("itunes.apple.com") ||
+                        host.contains("sj.qq.com") ||
+                        path.contains("appdownload")
+                    ) {
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                    super.onPageFinished(view, finishedUrl)
+                    schedule(350L) { probeDom(false) }
+                }
+            }
+
+            activePreviewWebViews.add(webView)
+            val decor = window?.decorView as? ViewGroup
+            if (decor != null) {
+                decor.addView(webView, FrameLayout.LayoutParams(390, 844))
+            } else {
+                webView.measure(
+                    View.MeasureSpec.makeMeasureSpec(390, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(844, View.MeasureSpec.EXACTLY),
+                )
+                webView.layout(0, 0, 390, 844)
+            }
+
+            // 独立于 onPageFinished 定时轮询：即使第三方统计脚本卡住，也能在业务接口返回后立刻收尾
+            for (ms in longArrayOf(900L, 1600L, 2500L, 3600L, 4600L)) {
+                if (ms < timeoutMs - 200L) {
+                    schedule(ms) { probeDom(false) }
+                }
+            }
+            schedule(timeoutMs.toLong()) { probeDom(true) }
+
+            webView.loadUrl(url)
+        }
+    }
+
+    private fun disposePreviewWebView(webView: WebView) {
+        activePreviewWebViews.remove(webView)
+        try {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.webViewClient = WebViewClient()
+            webView.webChromeClient = null
+            webView.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun parseEvalJsonObject(raw: String?): JSONObject? {
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return try {
+            val v = JSONTokener(raw).nextValue()
+            when (v) {
+                is JSONObject -> v
+                is String -> if (v.trim().startsWith("{")) JSONObject(v) else null
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 }

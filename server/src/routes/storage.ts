@@ -9,11 +9,11 @@
  *   2. 读保持公开（`<img>` 标签带不了 Authorization 头），
  *      靠 key 里的 UUID 不可枚举来防扫。这是明确接受的取舍。
  */
-import { createReadStream } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join, posix } from 'node:path'
+import { basename, dirname, join, posix } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { createWriteStream } from 'node:fs'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { config } from '../config.js'
 import { cosObjectUrl } from '../cos.js'
@@ -21,6 +21,27 @@ import { requireAuth } from '../auth/guard.js'
 import { badRequest, forbidden, notFound, tooLarge } from '../errors.js'
 
 const root = (): string => join(config.dataDir, 'uploads')
+
+/** APK 完整性校验值缓存（按路径 + 大小 + mtime 失效），避免每次下载重复算 SHA-256。 */
+const apkShaCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>()
+
+async function getApkSha256(filePath: string, size: number, mtimeMs: number): Promise<string> {
+  const cached = apkShaCache.get(filePath)
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) {
+    return cached.sha256
+  }
+  const hash = createHash('sha256')
+  await new Promise<void>((resolve, reject) => {
+    const s = createReadStream(filePath)
+    s.on('data', (chunk) => hash.update(chunk))
+    s.on('end', () => resolve())
+    s.on('error', reject)
+  })
+  const sha256 = hash.digest('hex')
+  if (apkShaCache.size >= 32) apkShaCache.clear()
+  apkShaCache.set(filePath, { size, mtimeMs, sha256 })
+  return sha256
+}
 
 /** 防路径穿越。`..` 一律拒绝，规范化后必须还在根目录之下。 */
 function safeKey(rawKey: string): string {
@@ -184,10 +205,12 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
     const file = join(root(), bucket, key)
 
     let size: number
+    let mtimeMs: number
     try {
       const st = await stat(file)
       if (!st.isFile()) throw notFound()
       size = st.size
+      mtimeMs = st.mtimeMs
     } catch {
       // 图片改走 COS 之后，本地没有的文件要去 COS 找。
       // 302 而不是代理转发：让客户端直连 COS，不把流量再绕回这台 NAS。
@@ -201,11 +224,16 @@ export async function storageRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const type = contentTypeOf(key)
-    const base = {
+    const base: Record<string, string> = {
       'Content-Type': type,
       'Cache-Control': 'public, max-age=31536000, immutable',
       'Accept-Ranges': 'bytes',
       'X-Content-Type-Options': 'nosniff',
+    }
+    if (bucket === 'apk' && key.toLowerCase().endsWith('.apk')) {
+      const safeName = basename(key).replace(/["\\\r\n]/g, '')
+      base['Content-Disposition'] = `attachment; filename="${safeName}"`
+      base['X-Apk-Sha256'] = await getApkSha256(file, size, mtimeMs)
     }
 
     const range = parseRange(req.headers.range, size)
