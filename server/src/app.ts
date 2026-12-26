@@ -81,8 +81,12 @@ export async function buildApp(opts: BuildOptions = {}): Promise<FastifyInstance
   // 启用 COS 后必须把它加进 CSP：预签名直传是跨域 fetch（受 connect-src 管），
   // COS 上的图片是跨域 <img>（受 img-src 管），视频是跨域 <video>（受 media-src 管）。
   // 缺一条的表现分别是上传报 "Failed to fetch"、图片裂成空白、视频播不了且网络面板无请求。
+  // 链接卡片需展示任意 HTTPS 站点的封面图（img-src 放行 https:，但脚本与接口仍严格锁定 'self' / COS）
   const cos = cosOrigin()
-  const imgSrc = cos ? `'self' data: blob: ${cos}` : `'self' data: blob:`
+  const imgSrc =
+    cos && !cos.startsWith('https://')
+      ? `'self' data: blob: https: ${cos}`
+      : `'self' data: blob: https:`
   const mediaSrc = cos ? `'self' data: blob: ${cos}` : `'self' data: blob:`
   const connectSrc = cos ? `'self' ${cos}` : `'self'`
   const csp =
